@@ -17,14 +17,17 @@ sys.path.insert(0, str(HERE / 'harness'))
 from common import freeze, read_json, sha256, write_json, image_name
 from sd21_janus.protocol import selected_key, calibrate, aggregate_detection
 
-ROOT = Path(os.environ.get('SD21_JANUS_ROOT', '/var/lib/structure32_sd21_janus'))
-SOURCE = Path(os.environ.get('SD21_SOURCE_RUN', '/var/lib/structure32_student12500/runs/structure32'))
-COCO = Path(os.environ.get('SD21_COCO_PROMPTS', '/var/lib/structure32_newprompts_rank32/coco_disjoint_source/prompts.json'))
+LEGACY_ROOT = Path('/var/lib/structure32_sd21_janus')
+DEFAULT_ROOT = LEGACY_ROOT if LEGACY_ROOT.is_dir() and os.access(LEGACY_ROOT, os.W_OK) else HERE.parent / 'runs/sd21_janus'
+ROOT = Path(os.environ.get('SD21_JANUS_ROOT', str(DEFAULT_ROOT)))
+DATA = HERE / 'data'
+COCO = DATA / 'coco_disjoint.json'
+SD21 = ROOT / 'models/sd21'
 JANUS = Path(os.environ.get('SD21_JANUS_MODEL', str(ROOT / 'models/janus_pro_1b')))
 JANUS_LIB = Path(os.environ.get('SD21_JANUS_LIB', str(HERE / 'vendor')))
 RUN = ROOT / 'teacher_run'
 COCO_RUN = ROOT / 'coco_run'
-STAGES = ('prepare', 'carrier', 'calibration', 'k1', 'reference', 'refine', 'generate', 'janus', 'evaluate')
+STAGES = ('prepare', 'clean', 'carrier', 'calibration', 'k1', 'reference', 'refine', 'generate', 'janus', 'evaluate')
 JANUS_REPO = 'deepseek-ai/Janus-Pro-1B'
 JANUS_REVISION = '960ab33191f61342a4c60ae74d8dc356a39fafcb'
 
@@ -38,11 +41,13 @@ def janus_library_paths(root):
     raise FileNotFoundError(f'Janus Python package missing from {root}')
 
 
-def check_janus_dependencies():
-    required = ('torch', 'torchvision', 'transformers', 'timm', 'attrdict', 'einops', 'sentencepiece')
+def check_dependencies():
+    required = ('torch', 'torchvision', 'transformers', 'diffusers', 'peft', 'accelerate',
+                'safetensors', 'huggingface_hub', 'numpy', 'PIL', 'lpips', 'timm',
+                'attrdict', 'einops', 'sentencepiece')
     missing = [name for name in required if importlib.util.find_spec(name) is None]
     if missing:
-        raise RuntimeError('Missing Janus environment dependencies: ' + ', '.join(missing))
+        raise RuntimeError('Missing Python dependencies: ' + ', '.join(missing) + '. See README.md.')
 
 
 def identity():
@@ -98,22 +103,35 @@ def ensure_janus_model(path):
     write_json(marker, dict(repository=JANUS_REPO, revision=JANUS_REVISION))
 
 
+def ensure_sd21_model(path, manifest):
+    path = Path(path)
+    if all((path / name).is_file() for name in manifest['files']):
+        return
+    from huggingface_hub import snapshot_download
+    print(f"Downloading {manifest['repository']} at {manifest['revision']} to {path}", flush=True)
+    snapshot_download(repo_id=manifest['repository'], revision=manifest['revision'], local_dir=str(path),
+                      allow_patterns=list(manifest['files']))
+
+
 def prepare():
     from semantic_assets import snapshot_identity
-    ensure_janus_model(JANUS)
     janus_library_paths(JANUS_LIB)
-    check_janus_dependencies()
+    check_dependencies()
+    manifest = read_json(DATA / 'sd21_manifest.json')
+    ensure_sd21_model(SD21, manifest)
+    if snapshot_identity(SD21) != manifest['files']:
+        raise RuntimeError(f'SD2.1 snapshot differs from the pinned original: {SD21}')
+    ensure_janus_model(JANUS)
     janus_hashes = {p.relative_to(JANUS).as_posix(): sha256(p) for p in sorted(JANUS.rglob('*'))
                     if p.is_file() and '.cache' not in p.parts}
-    config, assets, prompts = (read_json(SOURCE / f'{name}.json') for name in ('config', 'assets', 'prompts'))
+    config = read_json(DATA / 'structure32_config.json')
+    prompts = read_json(DATA / 'structure32_prompts.json')
     for split, count in (('train', 5000), ('calibration', 5000), ('test', 1000)):
         if len(prompts[split]) != count:
             raise RuntimeError(f'Expected {count} original {split} prompts')
     if config['num_bits'] != 32 or config['key_seed'] != 0 or config['seed'] != 0:
         raise RuntimeError('Unexpected original key or generation seed')
-    if snapshot_identity(assets['teacher_clean']) != assets['teacher_clean_hashes']:
-        raise RuntimeError('SD2.1 snapshot differs from original')
-    if sha256(SOURCE / 'prompts.json') != assets['prompt_sha256']:
+    if sha256(DATA / 'structure32_prompts.json') != 'c9593dcf889f3d630ff71c974bb7385964ea8bfe120e260ecaee538527c3d866':
         raise RuntimeError('Original prompt file changed')
     coco = read_json(COCO)
     if sha256(COCO) != '5cf63b020893205a1865fa9f238bc81d63d1cd50bdb3d0a0958b007f4cdd84c2':
@@ -125,20 +143,45 @@ def prepare():
     config.update(teacher_rank=32, semantic_t_max=500, inference_steps=50, teacher_batch=4,
                   score_batch=config.get('score_batch', 8),
                   carrier_pc_min=8, carrier_pc_max=39, stable_candidate_count=32)
-    clean = {}
-    for split in ('train', 'calibration'):
-        src = SOURCE / 'images' / f'teacher_clean_{split}'
-        clean[split] = verify_clean(src, prompts[split])
-        link(src, RUN / 'images' / src.name)
+    config.pop('cache', None)
+    config.pop('student_snapshot', None)
+    config['teacher_snapshot'] = str(SD21)
+    assets = dict(teacher_clean=str(SD21), teacher=str(SD21), teacher_clean_hashes=manifest['files'],
+                  teacher_source=dict(repository=manifest['repository'], revision=manifest['revision']),
+                  prompt_sha256=sha256(DATA / 'structure32_prompts.json'))
     freeze(ROOT / 'experiment.json', dict(method='sd21_rgb_fixed_pca_8_39', code=identity(),
-           source=str(SOURCE.resolve()), source_config=sha256(SOURCE / 'config.json'),
-           source_assets=sha256(SOURCE / 'assets.json'), source_prompts=sha256(SOURCE / 'prompts.json'),
-           clean_manifests=clean, coco_prompts=sha256(COCO), janus_model=str(JANUS.resolve()),
+           bundled_data={p.name: sha256(p) for p in sorted(DATA.glob('*.json'))},
+           sd21_model=str(SD21.resolve()), coco_prompts=sha256(COCO), janus_model=str(JANUS.resolve()),
            janus_model_files=janus_hashes, janus_lib=str(JANUS_LIB.resolve())))
     for dest, rows in ((RUN, prompts), (COCO_RUN, coco)):
         freeze(dest / 'config.json', config)
         freeze(dest / 'assets.json', assets)
         freeze(dest / 'prompts.json', rows)
+
+
+def clean():
+    from semantic_teacher import generate_set, load_native
+    model = read_json(RUN / 'assets.json')['teacher_clean']
+    pipe = load_native(model)
+    for split in ('train', 'calibration'):
+        generate_set(RUN, model, split, f'teacher_clean_{split}', pipe)
+    prompts = read_json(RUN / 'prompts.json')
+    manifests = {}
+    for split in ('train', 'calibration'):
+        folder = RUN / 'images' / f'teacher_clean_{split}'
+        manifests[split] = verify_clean(folder, prompts[split])
+    original = read_json(DATA / 'original_train_hashes.json')
+    actual = read_json(RUN / 'images/teacher_clean_train/image_hashes.json')
+    expected = original['image_sha256']
+    if len(expected) != len(actual):
+        raise RuntimeError('Original training hash count changed')
+    matches = sum(e['sha256'] == h for e, h in zip(actual, expected))
+    report = dict(manifests=manifests, original_train_hash_matches=matches, total=len(actual),
+                  note='Images regenerated from original prompts, seeds and SD2.1; pixel hashes can vary by GPU and library version.')
+    freeze(ROOT / 'clean_reproduction.json', report)
+    print(f'Original training image hashes matched: {matches}/{len(actual)}', flush=True)
+    if os.environ.get('SD21_REQUIRE_ORIGINAL_IMAGE_HASHES') == '1' and matches != len(actual):
+        raise RuntimeError('Original image hashes differ; see clean_reproduction.json')
 
 
 def carrier():
@@ -396,6 +439,6 @@ if __name__ == '__main__':
     if stage == 'all':
         run_all()
     else:
-        {'prepare': prepare, 'carrier': carrier, 'calibration': calibration,
+        {'prepare': prepare, 'clean': clean, 'carrier': carrier, 'calibration': calibration,
          'k1': lambda: train('k1'), 'reference': reference, 'refine': lambda: train('refine'),
          'generate': generate, 'janus': janus, 'evaluate': evaluate}[stage]()

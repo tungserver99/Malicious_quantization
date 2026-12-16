@@ -1,43 +1,42 @@
 # Structure32 SD2.1 → Janus
 
-Pipeline độc lập cho thí nghiệm PCA 8–39. Chạy từ thư mục repository trên server bằng lệnh sau.
+Chạy từ thư mục repository trên server có GPU CUDA.
 
 ```bash
 bash run_sd21_janus.sh
 ```
 
-Shell chỉ gọi Python. Pipeline tự tải Janus-Pro-1B từ Hugging Face theo revision đã ghim nếu chưa có snapshot. Môi trường CUDA, thư viện và dữ liệu Structure32 cần có trên server.
+Shell chỉ gọi Python. Pipeline tự tải SD2.1 và Janus-Pro-1B theo revision cố định, tự sinh ảnh sạch, huấn luyện hai phase và distill Janus. Không cần thư mục từ server cũ. Các prompt Structure32 và coco_disjoint gốc đã có trong `sd21_janus/data/`. Mã Janus chính thức nằm trong `sd21_janus/vendor/`.
 
-## Đầu vào
+## Môi trường
 
-Các biến dưới đây là tùy chọn nếu server đã có bố cục mặc định.
+Cần Python với PyTorch CUDA, torchvision, Diffusers, Transformers, PEFT, huggingface_hub, safetensors, NumPy, Pillow, LPIPS, timm, attrdict, einops và sentencepiece. Cần kết nối Hugging Face khi tải model lần đầu và đủ dung lượng cho model, ảnh và checkpoint. Pipeline cũng có thể tải trọng số AlexNet của LPIPS vào cache PyTorch.
 
-| Biến | Giá trị mặc định |
-|---|---|
-| `SD21_SOURCE_RUN` | `/var/lib/structure32_student12500/runs/structure32` |
-| `SD21_COCO_PROMPTS` | `/var/lib/structure32_newprompts_rank32/coco_disjoint_source/prompts.json` |
-| `SD21_JANUS_MODEL` | `$SD21_JANUS_ROOT/models/janus_pro_1b` |
-| `SD21_JANUS_LIB` | `sd21_janus/vendor` trong repository |
-| `SD21_JANUS_ROOT` | `/var/lib/structure32_sd21_janus` |
+Nếu môi trường chưa có phụ thuộc Janus, cài chúng trong môi trường Python của bạn.
 
-Nguồn Structure32 cần `config.json`, `assets.json`, `prompts.json` và ảnh sạch `images/teacher_clean_{train,calibration}` cùng manifest `image_hashes.json`. Snapshot SD2.1 phải tồn tại tại đường dẫn trong `assets.json`. File COCO phải là file Janus gốc với SHA-256 đã ghim trong pipeline. Mã Python Janus chính thức đã được đóng gói trong repository. Cần PyTorch CUDA, torchvision, Diffusers, Transformers, PEFT, safetensors, huggingface_hub, NumPy, Pillow, LPIPS, timm, attrdict, einops và sentencepiece tương thích với thí nghiệm gốc. Lần tải Janus đầu tiên cần kết nối Hugging Face và khoảng 4,2 GB dung lượng.
-
-Mã Janus lấy từ [DeepSeek Janus](https://github.com/deepseek-ai/Janus/tree/1daa72fa409002d40931bd7b36a9280362469ead), kèm giấy phép MIT tại `sd21_janus/vendor/JANUS_LICENSE`. Có thể đặt `SD21_JANUS_LIB` để dùng bản thư viện riêng.
+```bash
+pip install timm attrdict einops sentencepiece
+```
 
 ## Quy trình
 
-Pipeline fit PCA từ 5.000 ảnh sạch, chọn 32 PC trong khoảng 8–39 bằng RNG gốc, rồi tính lại tau, sigma và T trên 5.000 ảnh calibration. Phase 1 dùng preservation và loss RGB. Phase 2 giữ hai nhánh latent và cycle của objective gốc, cùng LPIPS, watermark preservation và chuẩn hóa gradient. Sau khi sinh ảnh teacher mới, pipeline huấn luyện Janus LoRA rank 4 trong 12.500 bước và sinh ảnh test.
+1. Tải và kiểm tra snapshot SD2.1, tải Janus-Pro-1B.
+2. Sinh 5.000 ảnh sạch train và 5.000 ảnh calibration theo prompt, seed và lịch gốc.
+3. Fit PCA, chọn PC 8–39, tính lại tau, sigma và T.
+4. Train teacher Phase 1 với loss RGB và Phase 2 với objective gốc.
+5. Sinh ảnh teacher trên coco_disjoint, train Janus LoRA rank 4 trong 12.500 bước.
+6. Sinh ảnh test, đánh giá teacher, Janus và Janus sạch theo 24/32 bit sau khi aggregate tọa độ. Báo cáo LPIPS và PSNR ghép cặp.
 
-Đầu ra nằm dưới `SD21_JANUS_ROOT`. Log từng bước nằm trong `logs/`, checkpoint teacher trong `k1/` và `refine/`, checkpoint Janus trong `janus/checkpoints/`. Kết quả nằm tại `results/summary.csv` và `results/summary.json`. TPR/FPR dùng tọa độ trung bình trước khi giải mã theo dấu và ngưỡng 24/32. Báo cáo cũng ghi LPIPS và PSNR ghép cặp. Dữ liệu sạch được liên kết từ nguồn, còn carrier, calibration, ảnh watermark, điểm số và checkpoint được tạo riêng.
+Chạy lại cùng lệnh để resume. Log, checkpoint và kết quả nằm trong thư mục chạy. Kết quả ở `results/summary.csv` và `results/summary.json`.
 
-Chạy lại cùng lệnh để resume. Pipeline kiểm tra hash đầu vào, mã nguồn và checkpoint teacher. Checkpoint Janus được lưu mỗi 1.250 bước. Nếu cần chạy thí nghiệm với mã hoặc đầu vào khác, chọn một thư mục `SD21_JANUS_ROOT` mới.
+Mặc định pipeline tái sử dụng `/var/lib/structure32_sd21_janus` nếu thư mục này đã tồn tại và có quyền ghi, nếu không sẽ dùng `runs/sd21_janus` trong repository. Có thể đặt `SD21_JANUS_ROOT` để chọn ổ đĩa khác.
 
-## Smoke test CPU
+Ảnh sạch được sinh lại từ prompt và seed gốc. Hash pixel có thể khác giữa GPU hoặc phiên bản thư viện. Pipeline ghi số hash train trùng bản gốc vào `clean_reproduction.json`. Đặt `SD21_REQUIRE_ORIGINAL_IMAGE_HASHES=1` nếu cần dừng khi có hash khác.
+
+## Kiểm thử
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-Kiểm thử CPU xác nhận công thức, đường gradient và giải mã. Chạy đầy đủ cần GPU và dữ liệu/model trên server.
-
-Các hàm harness được trích từ `BEST_TEACHER_32bits_refine/harness` của dự án gốc. Phần teacher và Janus dựa trên `structure32_twophase/method.py` và `structure32_twophase_students/reference_refine600_janus_ar_job.py`.
+Model được ghim trong `sd21_janus/data/sd21_manifest.json` và `pipeline.py`. Mã Janus lấy từ [DeepSeek Janus](https://github.com/deepseek-ai/Janus/tree/1daa72fa409002d40931bd7b36a9280362469ead), kèm giấy phép MIT trong `sd21_janus/vendor/JANUS_LICENSE`.
