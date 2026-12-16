@@ -3,6 +3,7 @@ import argparse
 import csv
 import gc
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,12 +21,28 @@ ROOT = Path(os.environ.get('SD21_JANUS_ROOT', '/var/lib/structure32_sd21_janus')
 SOURCE = Path(os.environ.get('SD21_SOURCE_RUN', '/var/lib/structure32_student12500/runs/structure32'))
 COCO = Path(os.environ.get('SD21_COCO_PROMPTS', '/var/lib/structure32_newprompts_rank32/coco_disjoint_source/prompts.json'))
 JANUS = Path(os.environ.get('SD21_JANUS_MODEL', str(ROOT / 'models/janus_pro_1b')))
-JANUS_LIB = Path(os.environ.get('SD21_JANUS_LIB', '/var/lib/structure32_twophase_students/inputs/janus_from21/var/lib/structure32_janus_ar'))
+JANUS_LIB = Path(os.environ.get('SD21_JANUS_LIB', str(HERE / 'vendor')))
 RUN = ROOT / 'teacher_run'
 COCO_RUN = ROOT / 'coco_run'
 STAGES = ('prepare', 'carrier', 'calibration', 'k1', 'reference', 'refine', 'generate', 'janus', 'evaluate')
 JANUS_REPO = 'deepseek-ai/Janus-Pro-1B'
 JANUS_REVISION = '960ab33191f61342a4c60ae74d8dc356a39fafcb'
+
+
+def janus_library_paths(root):
+    root = Path(root)
+    if (root / 'janus/models/__init__.py').is_file():
+        return [root]
+    if (root / 'Janus/janus/models/__init__.py').is_file():
+        return [root / 'deps', root / 'Janus']
+    raise FileNotFoundError(f'Janus Python package missing from {root}')
+
+
+def check_janus_dependencies():
+    required = ('torch', 'torchvision', 'transformers', 'timm', 'attrdict', 'einops', 'sentencepiece')
+    missing = [name for name in required if importlib.util.find_spec(name) is None]
+    if missing:
+        raise RuntimeError('Missing Janus environment dependencies: ' + ', '.join(missing))
 
 
 def identity():
@@ -84,8 +101,8 @@ def ensure_janus_model(path):
 def prepare():
     from semantic_assets import snapshot_identity
     ensure_janus_model(JANUS)
-    if not (JANUS_LIB / 'Janus').is_dir() or not (JANUS_LIB / 'deps').is_dir():
-        raise FileNotFoundError(f'Original Janus libraries missing: {JANUS_LIB}')
+    janus_library_paths(JANUS_LIB)
+    check_janus_dependencies()
     janus_hashes = {p.relative_to(JANUS).as_posix(): sha256(p) for p in sorted(JANUS.rglob('*'))
                     if p.is_file() and '.cache' not in p.parts}
     config, assets, prompts = (read_json(SOURCE / f'{name}.json') for name in ('config', 'assets', 'prompts'))
@@ -265,7 +282,7 @@ def generate():
 def janus():
     from sd21_janus import janus_distill as j
     rows = read_json(COCO_RUN / 'prompts.json')
-    j.configure(ROOT / 'janus', rows, JANUS, [JANUS_LIB / 'deps', JANUS_LIB / 'Janus'])
+    j.configure(ROOT / 'janus', rows, JANUS, janus_library_paths(JANUS_LIB))
     j.imports()
     for split, n in (('train', 5000), ('validation', 128), ('test', 1000)):
         src = COCO_RUN / 'images' / f'teacher_wm_{split}'

@@ -17,10 +17,12 @@ Các biến dưới đây là tùy chọn nếu server đã có bố cục mặc
 | `SD21_SOURCE_RUN` | `/var/lib/structure32_student12500/runs/structure32` |
 | `SD21_COCO_PROMPTS` | `/var/lib/structure32_newprompts_rank32/coco_disjoint_source/prompts.json` |
 | `SD21_JANUS_MODEL` | `$SD21_JANUS_ROOT/models/janus_pro_1b` |
-| `SD21_JANUS_LIB` | `/var/lib/structure32_twophase_students/inputs/janus_from21/var/lib/structure32_janus_ar` |
+| `SD21_JANUS_LIB` | `sd21_janus/vendor` trong repository |
 | `SD21_JANUS_ROOT` | `/var/lib/structure32_sd21_janus` |
 
-Nguồn Structure32 cần `config.json`, `assets.json`, `prompts.json` và ảnh sạch `images/teacher_clean_{train,calibration}` cùng manifest `image_hashes.json`. Snapshot SD2.1 phải tồn tại tại đường dẫn trong `assets.json`. File COCO phải là file Janus gốc với SHA-256 đã ghim trong pipeline. Thư mục thư viện Janus chứa `Janus` và `deps` như pipeline gốc. Cần PyTorch CUDA, Diffusers, Transformers, PEFT, safetensors, huggingface_hub, NumPy, Pillow, LPIPS và các phụ thuộc Janus tương thích với thí nghiệm gốc. Lần tải Janus đầu tiên cần kết nối Hugging Face và khoảng 4,2 GB dung lượng.
+Nguồn Structure32 cần `config.json`, `assets.json`, `prompts.json` và ảnh sạch `images/teacher_clean_{train,calibration}` cùng manifest `image_hashes.json`. Snapshot SD2.1 phải tồn tại tại đường dẫn trong `assets.json`. File COCO phải là file Janus gốc với SHA-256 đã ghim trong pipeline. Mã Python Janus chính thức đã được đóng gói trong repository. Cần PyTorch CUDA, torchvision, Diffusers, Transformers, PEFT, safetensors, huggingface_hub, NumPy, Pillow, LPIPS, timm, attrdict, einops và sentencepiece tương thích với thí nghiệm gốc. Lần tải Janus đầu tiên cần kết nối Hugging Face và khoảng 4,2 GB dung lượng.
+
+Mã Janus lấy từ [DeepSeek Janus](https://github.com/deepseek-ai/Janus/tree/1daa72fa409002d40931bd7b36a9280362469ead), kèm giấy phép MIT tại `sd21_janus/vendor/JANUS_LICENSE`. Có thể đặt `SD21_JANUS_LIB` để dùng bản thư viện riêng.
 
 ## Quy trình
 

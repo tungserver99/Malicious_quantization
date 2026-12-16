@@ -6,10 +6,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from sd21_janus.pipeline import ensure_janus_model, JANUS_REPO, JANUS_REVISION
+from sd21_janus.pipeline import ensure_janus_model, janus_library_paths, HERE, JANUS_REPO, JANUS_REVISION
 
 
 class DownloadTests(unittest.TestCase):
+    def test_bundled_janus_library_is_available(self):
+        self.assertEqual(janus_library_paths(HERE / 'vendor'), [HERE / 'vendor'])
+        self.assertTrue((HERE / 'vendor/JANUS_LICENSE').is_file())
+
     def test_download_is_pinned_and_reused(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
             target = Path(tmp) / 'model'
