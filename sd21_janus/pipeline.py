@@ -19,11 +19,13 @@ from sd21_janus.protocol import selected_key, calibrate, aggregate_detection
 ROOT = Path(os.environ.get('SD21_JANUS_ROOT', '/var/lib/structure32_sd21_janus'))
 SOURCE = Path(os.environ.get('SD21_SOURCE_RUN', '/var/lib/structure32_student12500/runs/structure32'))
 COCO = Path(os.environ.get('SD21_COCO_PROMPTS', '/var/lib/structure32_newprompts_rank32/coco_disjoint_source/prompts.json'))
-JANUS = Path(os.environ.get('SD21_JANUS_MODEL', '/var/lib/structure32_twophase_students/models/janus_pro_1b'))
+JANUS = Path(os.environ.get('SD21_JANUS_MODEL', str(ROOT / 'models/janus_pro_1b')))
 JANUS_LIB = Path(os.environ.get('SD21_JANUS_LIB', '/var/lib/structure32_twophase_students/inputs/janus_from21/var/lib/structure32_janus_ar'))
 RUN = ROOT / 'teacher_run'
 COCO_RUN = ROOT / 'coco_run'
 STAGES = ('prepare', 'carrier', 'calibration', 'k1', 'reference', 'refine', 'generate', 'janus', 'evaluate')
+JANUS_REPO = 'deepseek-ai/Janus-Pro-1B'
+JANUS_REVISION = '960ab33191f61342a4c60ae74d8dc356a39fafcb'
 
 
 def identity():
@@ -55,10 +57,33 @@ def verify_clean(folder, rows):
     return sha256(folder / 'image_hashes.json')
 
 
+def ensure_janus_model(path):
+    path = Path(path)
+    marker = path / '.janus_snapshot.json'
+    def complete():
+        return (path / 'config.json').is_file() and (path / 'tokenizer_config.json').is_file() and (
+            (path / 'pytorch_model.bin').is_file() or (path / 'model.safetensors').is_file() or
+            (path / 'pytorch_model.bin.index.json').is_file() or (path / 'model.safetensors.index.json').is_file())
+    if marker.exists():
+        if read_json(marker) != dict(repository=JANUS_REPO, revision=JANUS_REVISION) or not complete():
+            raise RuntimeError(f'Invalid managed Janus snapshot: {path}')
+        return
+    if os.environ.get('SD21_JANUS_MODEL') and complete():
+        return
+    if path.exists() and any(path.iterdir()) and not (path / '.cache/huggingface').exists():
+        raise RuntimeError(f'Incomplete Janus directory contains unmanaged files: {path}')
+    from huggingface_hub import snapshot_download
+    print(f'Downloading {JANUS_REPO} at {JANUS_REVISION} to {path}', flush=True)
+    snapshot_download(repo_id=JANUS_REPO, revision=JANUS_REVISION, local_dir=str(path),
+                      allow_patterns=['*.json', '*.bin', '*.safetensors', '*.model', '*.py', '*.txt'])
+    if not complete():
+        raise RuntimeError(f'Downloaded Janus snapshot is incomplete: {path}')
+    write_json(marker, dict(repository=JANUS_REPO, revision=JANUS_REVISION))
+
+
 def prepare():
     from semantic_assets import snapshot_identity
-    if not (JANUS / 'config.json').is_file():
-        raise FileNotFoundError(f'Janus-Pro-1B snapshot missing: {JANUS}')
+    ensure_janus_model(JANUS)
     if not (JANUS_LIB / 'Janus').is_dir() or not (JANUS_LIB / 'deps').is_dir():
         raise FileNotFoundError(f'Original Janus libraries missing: {JANUS_LIB}')
     janus_hashes = {p.relative_to(JANUS).as_posix(): sha256(p) for p in sorted(JANUS.rglob('*'))

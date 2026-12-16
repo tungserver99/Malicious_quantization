@@ -6,7 +6,7 @@ Pipeline độc lập cho thí nghiệm PCA 8–39. Chạy từ thư mục repos
 bash run_sd21_janus.sh
 ```
 
-Shell chỉ gọi Python. Môi trường CUDA, thư viện và model phải được chuẩn bị trên server. Pipeline sử dụng SD2.1 và Janus-Pro-1B của thí nghiệm gốc, không tải model tự động.
+Shell chỉ gọi Python. Pipeline tự tải Janus-Pro-1B từ Hugging Face theo revision đã ghim nếu chưa có snapshot. Môi trường CUDA, thư viện và dữ liệu Structure32 cần có trên server.
 
 ## Đầu vào
 
@@ -16,11 +16,11 @@ Các biến dưới đây là tùy chọn nếu server đã có bố cục mặc
 |---|---|
 | `SD21_SOURCE_RUN` | `/var/lib/structure32_student12500/runs/structure32` |
 | `SD21_COCO_PROMPTS` | `/var/lib/structure32_newprompts_rank32/coco_disjoint_source/prompts.json` |
-| `SD21_JANUS_MODEL` | `/var/lib/structure32_twophase_students/models/janus_pro_1b` |
+| `SD21_JANUS_MODEL` | `$SD21_JANUS_ROOT/models/janus_pro_1b` |
 | `SD21_JANUS_LIB` | `/var/lib/structure32_twophase_students/inputs/janus_from21/var/lib/structure32_janus_ar` |
 | `SD21_JANUS_ROOT` | `/var/lib/structure32_sd21_janus` |
 
-Nguồn Structure32 cần `config.json`, `assets.json`, `prompts.json` và ảnh sạch `images/teacher_clean_{train,calibration}` cùng manifest `image_hashes.json`. Snapshot SD2.1 phải tồn tại tại đường dẫn trong `assets.json`. File COCO phải là file Janus gốc với SHA-256 đã ghim trong pipeline. Thư mục thư viện Janus chứa `Janus` và `deps` như pipeline gốc. Cần PyTorch CUDA, Diffusers, Transformers, PEFT, safetensors, NumPy, Pillow, LPIPS và các phụ thuộc Janus tương thích với thí nghiệm gốc.
+Nguồn Structure32 cần `config.json`, `assets.json`, `prompts.json` và ảnh sạch `images/teacher_clean_{train,calibration}` cùng manifest `image_hashes.json`. Snapshot SD2.1 phải tồn tại tại đường dẫn trong `assets.json`. File COCO phải là file Janus gốc với SHA-256 đã ghim trong pipeline. Thư mục thư viện Janus chứa `Janus` và `deps` như pipeline gốc. Cần PyTorch CUDA, Diffusers, Transformers, PEFT, safetensors, huggingface_hub, NumPy, Pillow, LPIPS và các phụ thuộc Janus tương thích với thí nghiệm gốc. Lần tải Janus đầu tiên cần kết nối Hugging Face và khoảng 4,2 GB dung lượng.
 
 ## Quy trình
 
