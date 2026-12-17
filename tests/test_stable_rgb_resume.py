@@ -11,10 +11,34 @@ from sd21_stable import resume_phase2 as migration
 from sd21_stable.teacher_rgb import Teacher
 from sd21_janus.teacher_method import Teacher as OriginalTeacher
 import test_teacher_objective
-from common import read_json, write_json
+from common import read_json, write_json, sha256
 
 
 class StableRGBTests(unittest.TestCase):
+    def test_historical_stage_protocols_use_teacher_specs(self):
+        from sd21_janus import teacher_method
+        for stage, steps, lr, native in (('k1', 3000, 1e-4, False), ('refine', 600, 1e-5, True)):
+            protocol = migration.historical_protocol(stage, 1.25, 'carrier', 'init', 'reference')
+            self.assertEqual(protocol, dict(method='sd21_rgb_fixed_pca_twophase', stage=stage,
+                                            steps=steps, lr=lr, native=native, target=1.25,
+                                            carrier='carrier', init='init', reference='reference',
+                                            code=sha256(teacher_method.__file__)))
+
+    def test_verify_old_refine_protocol(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_json(root / 'teacher_fp/calibration_target.json',
+                       {'targets': [{'target_score': 1.25}]})
+            folder = root / 'refine'
+            write_json(folder / 'protocol.json',
+                       migration.historical_protocol('refine', 1.25, 'carrier', 'adapter', 'reference'))
+            preserved = dict(carrier='carrier', phase1_adapter='adapter', reference='reference')
+            with patch.object(migration.base, 'RUN', root):
+                self.assertEqual(migration.verify_old_refine(folder, preserved), sha256(folder / 'protocol.json'))
+                preserved['phase1_adapter'] = 'changed'
+                with self.assertRaisesRegex(RuntimeError, 'Old Phase 2 protocol'):
+                    migration.verify_old_refine(folder, preserved)
+
     def test_phase2_uses_identical_phase1_rgb_and_gradient(self):
         factory = test_teacher_objective.ObjectiveTests()
         reference = factory.make_teacher()

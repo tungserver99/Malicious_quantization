@@ -31,6 +31,13 @@ def verify_checkpoint(folder, protocol):
     return proof
 
 
+def historical_protocol(stage, target, carrier, init, reference):
+    from sd21_janus import teacher_method
+    return dict(method='sd21_rgb_fixed_pca_twophase', stage=stage,
+                **teacher_method.STAGES[stage], target=target, init=init,
+                reference=reference, carrier=carrier, code=sha256(teacher_method.__file__))
+
+
 def verify_preserved():
     """Verify the old experiment without rewriting its frozen metadata."""
     from semantic_assets import snapshot_identity
@@ -90,10 +97,7 @@ def verify_preserved():
             'Calibration target changed')
     k1 = ROOT / 'k1'
     p1 = read_json(k1 / 'protocol.json')
-    from sd21_janus import teacher_method
-    expected_p1 = dict(method='sd21_rgb_fixed_pca_twophase', stage='k1',
-                       **base.STAGES['k1'], target=target, init='clean SD2.1', reference=None,
-                       carrier=carrier_hash, code=sha256(teacher_method.__file__))
+    expected_p1 = historical_protocol('k1', target, carrier_hash, 'clean SD2.1', None)
     require(p1 == expected_p1, 'Phase 1 protocol changed')
     checkpoint = verify_checkpoint(k1 / 'checkpoint-3000', p1)
     done = read_json(k1 / 'trained.json')
@@ -116,11 +120,9 @@ def verify_preserved():
 
 
 def verify_old_refine(folder, preserved):
-    from sd21_janus import teacher_method
-    expected = dict(method='sd21_rgb_fixed_pca_twophase', stage='refine', **base.STAGES['refine'],
-                    target=read_json(base.RUN / 'teacher_fp/calibration_target.json')['targets'][0]['target_score'],
-                    init=preserved['phase1_adapter'], reference=preserved['reference'],
-                    carrier=preserved['carrier'], code=sha256(teacher_method.__file__))
+    target = read_json(base.RUN / 'teacher_fp/calibration_target.json')['targets'][0]['target_score']
+    expected = historical_protocol('refine', target, preserved['carrier'],
+                                   preserved['phase1_adapter'], preserved['reference'])
     require(read_json(folder / 'protocol.json') == expected, 'Old Phase 2 protocol is unexpected')
     return sha256(folder / 'protocol.json')
 
