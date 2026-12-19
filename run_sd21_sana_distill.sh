@@ -1,1 +1,1 @@
-python -m sd21_sana.pipeline all
+python -m sd21_sana.reader_repair all

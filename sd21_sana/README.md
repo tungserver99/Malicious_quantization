@@ -15,3 +15,5 @@ Kết quả mặc định nằm trong `stable_sana_r4/` bên dưới thư mục 
 Evaluation dùng 1.000 prompt test, cùng seed cho SANA gốc và hai adapter. Verifier SD2.1 chấp nhận ít nhất 24/32 bit, aggregate 1, 32, 64, 128, 256 và 512. `results/summary.csv` và `results/summary.json` chứa TPR, FPR quan sát được và LPIPS/PSNR so với SANA gốc. Ở aggregate 512 chỉ có một nhóm mỗi phân hoạch, các phân hoạch lặp có thể dùng lại ảnh.
 
 Chạy lại cùng lệnh để resume. Log nằm trong `logs/`. Checkpoint và dữ liệu nguồn được kiểm tra hash trước khi dùng.
+
+Nếu project đã được chuyển thư mục và metadata còn đường dẫn SD2.1 cũ, có thể chạy riêng evaluation bằng `python -m sd21_sana.reader_repair evaluate`. Pipeline tìm snapshot SD2.1 khớp hash, hoặc tải snapshot đã ghim khi cần. Có thể đặt `SD21_SANA_READER` thành đường dẫn snapshot đúng hash. Scores mới nằm trong `reader_evaluation/scores/`.
