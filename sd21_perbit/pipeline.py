@@ -120,6 +120,27 @@ def copy_json(source, destination):
     tmp.replace(destination)
 
 
+def freeze_generation_config(path, value):
+    """Allow a batch-only config change before any images use that config."""
+    path = Path(path)
+    if not path.exists():
+        freeze(path, value)
+        return
+    previous = read_json(path)
+    if previous == value:
+        return
+    old_without_batch = dict(previous)
+    new_without_batch = dict(value)
+    old_without_batch.pop('generation_batch', None)
+    new_without_batch.pop('generation_batch', None)
+    require(old_without_batch == new_without_batch,
+            f'Resume settings changed beyond generation batch: {path}')
+    images = path.parent / 'images'
+    require(not images.exists() or not any(images.rglob('sample_*.png')),
+            f'Cannot change generation batch after image generation started: {images}')
+    write_json(path, value)
+
+
 def configure_generation_batch(config):
     """Set clean-image generation batch and safely reset only incomplete splits."""
     raw = os.environ.get('SD21_PERBIT_GENERATION_BATCH', str(config.get('generation_batch', 16)))
@@ -194,7 +215,10 @@ def bootstrap_stable_inputs():
     for name, value in (('config.json', config), ('assets.json', assets), ('prompts.json', prompts)):
         freeze(RUN / name, value)
     for name, value in (('config.json', config), ('assets.json', assets), ('prompts.json', coco)):
-        freeze(COCO_RUN / name, value)
+        if name == 'config.json':
+            freeze_generation_config(COCO_RUN / name, value)
+        else:
+            freeze(COCO_RUN / name, value)
 
     if not (RUN / 'images/teacher_clean_train/image_hashes.json').is_file() or not (
             RUN / 'images/teacher_clean_calibration/image_hashes.json').is_file():
