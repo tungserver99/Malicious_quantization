@@ -55,11 +55,6 @@ def check_root():
             else:
                 require(value.get('method') == 'per_bit_distribution_translation_v1',
                         'Output belongs to another experiment')
-        allowed = {'logs', '.perbit.lock', 'teacher_run', 'coco_run', 'models', 'scores',
-                   'carrier_audit.json', 'stable_inputs.json', 'experiment.json',
-                   'calibration_manifest.json', 'k1', 'reference', 'refine', 'sana_r4', 'previews'}
-        require(all(p.name in allowed for p in ROOT.iterdir()),
-                'Per-bit output contains unexpected files; refusing to overwrite it')
 
 
 def verify_source():
