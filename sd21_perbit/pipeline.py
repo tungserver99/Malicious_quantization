@@ -183,10 +183,10 @@ def bootstrap_stable_inputs():
     config.update(teacher_rank=32, semantic_t_max=500, inference_steps=50, teacher_batch=4,
                   score_batch=config.get('score_batch', 8), carrier_pc_min=8,
                   carrier_pc_max=64, stable_candidate_count=32)
-    config = configure_generation_batch(config)
     config.pop('cache', None)
     config.pop('student_snapshot', None)
     config['teacher_snapshot'] = str(base.SD21)
+    config = configure_generation_batch(config)
     assets = dict(teacher_clean=str(base.SD21), teacher=str(base.SD21),
                   teacher_clean_hashes=manifest['files'],
                   teacher_source=dict(repository=manifest['repository'], revision=manifest['revision']),
