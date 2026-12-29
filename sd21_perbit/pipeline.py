@@ -312,6 +312,92 @@ def bootstrap_stable_inputs():
         base.calibration()
 
 
+def migrate_experiment_manifest(manifest):
+    """Record a one-time, exact code-hash migration without relaxing later checks."""
+    path = ROOT / 'experiment.json'
+    if not path.exists():
+        freeze(path, manifest)
+        return
+    previous = read_json(path)
+    if previous == manifest:
+        calibration_path = ROOT / 'calibration_manifest.json'
+        if calibration_path.exists():
+            calibration = read_json(calibration_path)
+            current_hash = sha256(path)
+            if calibration.get('experiment') != current_hash:
+                logs = ROOT / 'logs'
+                old_manifest_backup = logs / 'experiment_before_resume_check_fix.json'
+                calibration_backup = logs / 'calibration_before_resume_check_fix.json'
+                require(old_manifest_backup.exists() and calibration_backup.exists(),
+                        'Interrupted manifest migration has no verified backups')
+                old_manifest = read_json(old_manifest_backup)
+                old_calibration = read_json(calibration_backup)
+                require(calibration == old_calibration and
+                        old_calibration.get('experiment') == sha256(old_manifest) and
+                        calibration.get('calibration') == sha256(RUN / 'teacher_fp/per_bit_calibration.json'),
+                        'Interrupted manifest migration backups do not match')
+                old_pipeline_hash = old_manifest['code']['pipeline.py']
+                new_pipeline_hash = manifest['code']['pipeline.py']
+                calibration['experiment'] = current_hash
+                write_json(calibration_path, calibration)
+                freeze(logs / 'experiment_manifest_migration.json',
+                       dict(reason='resume allowlist fix only',
+                            old_experiment_sha256=sha256(old_manifest_backup),
+                            new_experiment_sha256=current_hash,
+                            old_pipeline_sha256=old_pipeline_hash,
+                            new_pipeline_sha256=new_pipeline_hash,
+                            calibration_sha256=calibration['calibration']))
+        return
+
+    old_without_code, new_without_code = dict(previous), dict(manifest)
+    old_code = old_without_code.pop('code', {})
+    new_code = new_without_code.pop('code', {})
+    require(old_without_code == new_without_code and old_code.keys() == new_code.keys() and
+            old_code.get('pipeline.py') ==
+            '39ab2dde483fd50794c1f0d76ee99889378ba5fb3179a40d18e086d41e974e5d' and
+            all(old_code[name] == new_code[name] for name in new_code if name != 'pipeline.py'),
+            'Existing experiment manifest differs beyond the known resume-check fix')
+
+    logs = ROOT / 'logs'
+    logs.mkdir(parents=True, exist_ok=True)
+    old_manifest_backup = logs / 'experiment_before_resume_check_fix.json'
+    if old_manifest_backup.exists():
+        require(read_json(old_manifest_backup) == previous, 'Existing manifest backup differs')
+    else:
+        write_json(old_manifest_backup, previous)
+
+    calibration_path = ROOT / 'calibration_manifest.json'
+    calibration_backup = logs / 'calibration_before_resume_check_fix.json'
+    old_experiment_hash = sha256(path)
+    calibration = None
+    if calibration_path.exists():
+        calibration = read_json(calibration_path)
+        require(calibration.get('experiment') == old_experiment_hash and
+                calibration.get('calibration') == sha256(RUN / 'teacher_fp/per_bit_calibration.json'),
+                'Calibration manifest does not match the existing experiment')
+        if calibration_backup.exists():
+            require(read_json(calibration_backup) == calibration,
+                    'Existing calibration backup differs')
+        else:
+            write_json(calibration_backup, calibration)
+
+    write_json(path, manifest)
+    new_experiment_hash = sha256(path)
+    if calibration is not None:
+        calibration['experiment'] = new_experiment_hash
+        write_json(calibration_path, calibration)
+    migration = dict(reason='resume allowlist fix only', old_experiment_sha256=old_experiment_hash,
+                     new_experiment_sha256=new_experiment_hash,
+                     old_pipeline_sha256=old_code['pipeline.py'],
+                     new_pipeline_sha256=new_code['pipeline.py'],
+                     calibration_sha256=calibration.get('calibration') if calibration else None)
+    migration_path = logs / 'experiment_manifest_migration.json'
+    if migration_path.exists():
+        require(read_json(migration_path) == migration, 'Manifest migration provenance differs')
+    else:
+        write_json(migration_path, migration)
+
+
 def prepare():
     check_root()
     bootstrap_stable_inputs()
@@ -336,7 +422,7 @@ def prepare():
                     original_method=sha256(__import__('sd21_original.method', fromlist=['__file__']).__file__),
                     base_code=base.identity(), kappa=KAPPA, quantile=.01, quantile_method='linear',
                     key_seed=0, num_bits=32)
-    freeze(ROOT / 'experiment.json', manifest)
+    migrate_experiment_manifest(manifest)
     print('Verified and linked stable carrier/key and clean data', flush=True)
 
 
