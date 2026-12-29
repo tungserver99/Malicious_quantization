@@ -11,14 +11,14 @@ import sys
 import numpy as np
 from sd21_janus import pipeline as base
 from sd21_stable import pipeline as stable
-from common import freeze, read_json, sha256, write_json
+from common import freeze, image_name, read_json, sha256, write_json
 
 BASE_ROOT = base.ROOT.resolve()
-SOURCE = stable.ROOT
-SOURCE_RUN = SOURCE / 'teacher_run'
 ROOT = Path(os.environ.get('SD21_PERBIT_ROOT', str(BASE_ROOT / 'per_bit_translation'))).resolve()
 RUN = ROOT / 'teacher_run'
 COCO_RUN = ROOT / 'coco_run'
+SOURCE = ROOT
+SOURCE_RUN = RUN
 STAGES = ('prepare', 'calibrate', 'k1', 'reference', 'refine', 'generate',
           'sana_prepare', 'sana_cache', 'sana_train', 'sana_generate', 'sana_evaluate')
 HERE = Path(__file__).resolve().parent
@@ -31,7 +31,7 @@ def require(value, message):
 
 
 def configure():
-    protected = [SOURCE, BASE_ROOT / 'stable_carrier', BASE_ROOT / 'stable_sana_r4',
+    protected = [stable.ROOT, BASE_ROOT / 'stable_carrier', BASE_ROOT / 'stable_sana_r4',
                  base.SD21.resolve(), base.JANUS.resolve(), *(BASE_ROOT / n for n in ('k1', 'refine', 'janus'))]
     require(ROOT != BASE_ROOT and ROOT not in BASE_ROOT.parents and
             all(ROOT != p and ROOT not in p.parents and p not in ROOT.parents for p in protected),
@@ -62,12 +62,14 @@ def check_root():
 
 
 def verify_source():
-    from semantic_carrier import SemanticCarrier
-    experiment = read_json(SOURCE / 'experiment.json')
+    from sd21_stable.original_carrier import SemanticCarrier
+    experiment = read_json(SOURCE / 'stable_inputs.json')
     require(experiment['method'] == 'sd21_rgb_stable_pca_8_64' and
             experiment['base_code'] == base.identity(), 'Stable source or base code changed')
     require(all(sha256(stable.HERE / name) == digest for name, digest in experiment['code'].items()),
             'Historical stable source changed')
+    require(experiment['original_carrier'] == stable.ORIGINAL_COMPLETE_SHA,
+            'Bundled original carrier identity changed')
     carrier_file = SOURCE_RUN / 'carrier/complete.json'
     carrier_hash = sha256(carrier_file)
     SemanticCarrier.load(carrier_file.parent)
@@ -77,6 +79,7 @@ def verify_source():
     require(key['key_seed'] == 0 and key['num_bits'] == 32, 'Unexpected carrier key')
     prompts = read_json(SOURCE_RUN / 'prompts.json')
     clean = {}
+    generation_provenance = {}
     for split in ('train', 'calibration'):
         folder = SOURCE_RUN / 'images' / f'teacher_clean_{split}'
         clean[split] = base.verify_clean(folder, prompts[split])
@@ -85,15 +88,28 @@ def verify_source():
                 generation['prompts_sha256'] == sha256(SOURCE_RUN / 'prompts.json') and
                 generation['steps'] == 50 and generation['cfg'] == 7.5,
                 f'Clean source provenance changed: {split}')
+        batch_history = folder / 'generation_batches.json'
+        if batch_history.exists():
+            history = read_json(batch_history)
+            cursor = 0
+            for segment in history['segments']:
+                require(int(segment['start']) == cursor and int(segment['end']) > cursor and
+                        int(segment['batch_size']) > 0,
+                        f'Invalid generation batch history: {split}')
+                cursor = int(segment['end'])
+            require(history['num_images'] == len(prompts[split]) == cursor,
+                    f'Incomplete generation batch history: {split}')
+        generation_provenance[split] = dict(generation=sha256(folder / 'generation.json'),
+                                            batch_history=sha256(batch_history) if batch_history.exists() else None)
     require(len(prompts['train']) == len(prompts['calibration']) == 5000, 'Expected 5,000 clean images per split')
-    return dict(source=str(SOURCE), experiment=sha256(SOURCE / 'experiment.json'),
+    return dict(source=str(SOURCE), experiment=sha256(SOURCE / 'stable_inputs.json'),
                 base_code=base.identity(), carrier=carrier_hash, key=sha256(SOURCE_RUN / 'carrier/key.json'),
-                clean=clean)
+                clean=clean, generation_provenance=generation_provenance)
 
 
 def reader_path():
     from semantic_assets import snapshot_identity
-    assets = read_json(SOURCE_RUN / 'assets.json')
+    assets = read_json(RUN / 'assets.json')
     manifest = read_json(base.DATA / 'sd21_manifest.json')
     require(assets['teacher_clean_hashes'] == manifest['files'], 'Stable teacher SD2.1 snapshot changed')
     for candidate in (base.SD21, Path(assets['teacher_clean'])):
@@ -142,7 +158,7 @@ def freeze_generation_config(path, value):
 
 
 def configure_generation_batch(config):
-    """Set clean-image generation batch and safely reset only incomplete splits."""
+    """Set clean-image generation batch and retain completed image groups on resume."""
     raw = os.environ.get('SD21_PERBIT_GENERATION_BATCH', str(config.get('generation_batch', 16)))
     try:
         batch = int(raw)
@@ -164,19 +180,60 @@ def configure_generation_batch(config):
     require(old_without_batch == new_without_batch,
             'Existing clean generation config differs beyond generation batch; refusing to rewrite it')
     if previous.get('generation_batch') != batch:
+        require(not (ROOT / 'experiment.json').exists() and
+                not (RUN / 'teacher_fp/calibration_target.json').exists() and
+                not (ROOT / 'scores/clean_calibration.npz').exists(),
+                'Generation batch cannot change after calibration or experiment training has started')
+        from teacher import valid_image
         for split in ('train', 'calibration'):
             folder = RUN / 'images' / f'teacher_clean_{split}'
-            if (folder / 'image_hashes.json').exists():
+            generation_path = folder / 'generation.json'
+            if not generation_path.exists():
                 continue
-            if folder.exists():
-                for image in folder.glob('sample_*.png'):
+            generation = read_json(generation_path)
+            old_batch = int(generation['batch_size'])
+            if old_batch == batch:
+                continue
+            rows = read_json(RUN / 'prompts.json')[split]
+            contiguous = 0
+            while contiguous < len(rows) and valid_image(folder / image_name(contiguous), (512, 512)):
+                contiguous += 1
+            preserve_end = (contiguous // batch) * batch
+
+            history_path = folder / 'generation_batches.json'
+            if history_path.exists():
+                history = read_json(history_path)
+                segments = history['segments']
+            else:
+                segments = ([dict(start=0, end=contiguous, batch_size=old_batch)] if contiguous else [])
+            retained = []
+            for segment in segments:
+                start, end = int(segment['start']), int(segment['end'])
+                if start >= preserve_end:
+                    break
+                clipped_end = min(end, preserve_end)
+                if clipped_end > start:
+                    retained.append(dict(start=start, end=clipped_end,
+                                         batch_size=int(segment['batch_size'])))
+            if preserve_end < len(rows):
+                retained.append(dict(start=preserve_end, end=len(rows), batch_size=batch))
+            write_json(history_path, dict(num_images=len(rows), segments=retained))
+
+            for image in folder.glob('sample_*.png'):
+                try:
+                    index = int(image.stem.removeprefix('sample_'))
+                except ValueError:
+                    continue
+                if index >= preserve_end:
                     image.unlink()
-                for partial in folder.glob('*.partial.png'):
-                    partial.unlink()
-                for metadata in ('generation.json', 'metadata.jsonl'):
-                    path = folder / metadata
-                    if path.exists():
-                        path.unlink()
+            for partial in folder.glob('*.partial.png'):
+                partial.unlink()
+            for metadata in ('image_hashes.json', 'metadata.jsonl'):
+                path = folder / metadata
+                if path.exists():
+                    path.unlink()
+            generation['batch_size'] = batch
+            write_json(generation_path, generation)
         write_json(config_path, config)
     return config
 
@@ -264,12 +321,8 @@ def prepare():
     assets['teacher'] = str(model)
     config = read_json(SOURCE_RUN / 'config.json')
     config['teacher_snapshot'] = str(model)
-    for name in ('config.json', 'prompts.json'):
-        copy_json(SOURCE_RUN / name, RUN / name)
     freeze(RUN / 'assets.json', assets)
-    write_json(RUN / 'config.json', config)
-    for item in ('carrier', 'images/teacher_clean_train', 'images/teacher_clean_calibration'):
-        base.link(SOURCE_RUN / item, RUN / item)
+    freeze_generation_config(RUN / 'config.json', config)
     copy_json(SOURCE_RUN / 'teacher_fp/calibration_target.json', RUN / 'teacher_fp/calibration_target.json')
     coco = read_json(base.COCO)
     coco['validation'] = coco['validation'][:128]
