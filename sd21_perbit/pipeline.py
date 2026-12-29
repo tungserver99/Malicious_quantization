@@ -109,8 +109,78 @@ def copy_json(source, destination):
     tmp.replace(destination)
 
 
+def bootstrap_stable_inputs():
+    """Create the stable input run from the tracked carrier and pinned prompts."""
+    from semantic_assets import snapshot_identity
+    from sd21_stable.original_carrier import SemanticCarrier
+    import tempfile
+
+    ROOT.mkdir(parents=True, exist_ok=True)
+    RUN.mkdir(parents=True, exist_ok=True)
+    manifest = read_json(base.DATA / 'sd21_manifest.json')
+    base.ensure_sd21_model(base.SD21, manifest)
+    require(snapshot_identity(base.SD21) == manifest['files'], 'SD2.1 snapshot differs from its pinned hashes')
+    config = read_json(base.DATA / 'structure32_config.json')
+    prompts = read_json(base.DATA / 'structure32_prompts.json')
+    require(sha256(base.DATA / 'structure32_prompts.json') ==
+            'c9593dcf889f3d630ff71c974bb7385964ea8bfe120e260ecaee538527c3d866',
+            'Bundled Structure32 prompts changed')
+    coco = read_json(base.COCO)
+    require(sha256(base.COCO) == '5cf63b020893205a1865fa9f238bc81d63d1cd50bdb3d0a0958b007f4cdd84c2',
+            'Bundled COCO prompts changed')
+    coco['validation'] = coco['validation'][:128]
+    config.update(teacher_rank=32, semantic_t_max=500, inference_steps=50, teacher_batch=4,
+                  score_batch=config.get('score_batch', 8), carrier_pc_min=8,
+                  carrier_pc_max=64, stable_candidate_count=32)
+    config.pop('cache', None)
+    config.pop('student_snapshot', None)
+    config['teacher_snapshot'] = str(base.SD21)
+    assets = dict(teacher_clean=str(base.SD21), teacher=str(base.SD21),
+                  teacher_clean_hashes=manifest['files'],
+                  teacher_source=dict(repository=manifest['repository'], revision=manifest['revision']),
+                  prompt_sha256=sha256(base.DATA / 'structure32_prompts.json'))
+    for name, value in (('config.json', config), ('assets.json', assets), ('prompts.json', prompts)):
+        freeze(RUN / name, value)
+    for name, value in (('config.json', config), ('assets.json', assets), ('prompts.json', coco)):
+        freeze(COCO_RUN / name, value)
+
+    if not (RUN / 'images/teacher_clean_train/image_hashes.json').is_file() or not (
+            RUN / 'images/teacher_clean_calibration/image_hashes.json').is_file():
+        print('Generating the 5,000 clean teacher and 5,000 verifier calibration images', flush=True)
+        base.clean()
+
+    carrier = RUN / 'carrier'
+    if (carrier / 'complete.json').exists():
+        SemanticCarrier.load(carrier)
+    else:
+        stable.verify_original()
+        carrier.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=carrier.parent, prefix='.tracked-carrier-') as tmp:
+            copied = Path(tmp) / 'carrier'
+            shutil.copytree(stable.ORIGINAL, copied)
+            copied.rename(carrier)
+    carrier_hash = sha256(carrier / 'complete.json')
+    train_manifest = base.verify_clean(RUN / 'images/teacher_clean_train', prompts['train'])
+    freeze(ROOT / 'carrier_audit.json', dict(mode='original' if carrier_hash == stable.ORIGINAL_COMPLETE_SHA else 'preserved',
+           clean_manifest_sha256=train_manifest, carrier_sha256=carrier_hash,
+           original_sha256=stable.ORIGINAL_COMPLETE_SHA))
+
+    if not (ROOT / 'experiment.json').exists():
+        stable_code = {str(path.relative_to(stable.HERE)): sha256(path)
+                       for path in sorted(stable.HERE.rglob('*.py')) if '__pycache__' not in path.parts}
+        freeze(ROOT / 'experiment.json', dict(method='sd21_rgb_stable_pca_8_64', code=stable_code,
+               base_code=base.identity(),
+               bundled_data={p.name: sha256(p) for p in sorted(base.DATA.glob('*.json'))},
+               original_carrier=stable.ORIGINAL_COMPLETE_SHA, sd21_model=str(base.SD21.resolve())))
+    if not (RUN / 'teacher_fp/calibration_target.json').exists() or not (
+            ROOT / 'scores/clean_calibration.npz').exists():
+        print('Calibrating the fixed tracked carrier on the clean verifier images', flush=True)
+        base.calibration()
+
+
 def prepare():
     check_root()
+    bootstrap_stable_inputs()
     provenance = verify_source()
     model = reader_path()
     assets = read_json(SOURCE_RUN / 'assets.json')
@@ -130,13 +200,6 @@ def prepare():
     for name in ('config.json', 'assets.json'):
         copy_json(RUN / name, COCO_RUN / name)
     freeze(COCO_RUN / 'prompts.json', coco)
-    clean_test = SOURCE / 'coco_run/images/teacher_clean_test'
-    base.verify_clean(clean_test, coco['test'])
-    clean_generation = read_json(clean_test / 'generation.json')
-    require(clean_generation['model_hashes'] == assets['teacher_clean_hashes'] and
-            clean_generation['prompts_sha256'] == sha256(SOURCE / 'coco_run/prompts.json'),
-            'Existing clean teacher test generation changed')
-    base.link(clean_test, COCO_RUN / 'images/teacher_clean_test')
     manifest = dict(method='per_bit_distribution_translation_v1', source=provenance,
                     reader=str(model), reader_files=read_json(base.DATA / 'sd21_manifest.json')['files'],
                     code={name: sha256(HERE / name) for name in ('pipeline.py', 'teacher.py', 'trainer.py')},

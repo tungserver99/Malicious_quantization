@@ -6,7 +6,7 @@ Run from the repository root on the server.
 bash run_sd21_perbit_sana.sh
 ```
 
-This is a separate experiment under `runs/sd21_janus/per_bit_translation/`. It verifies and reuses the carrier and key from `sd21_stable`. It computes a new per-bit calibration from 5,000 verifier calibration images and 5,000 clean SD2.1 teacher images.
+This is a separate experiment under `runs/sd21_janus/per_bit_translation/`. The tracked original stable carrier bundle, including PCA and the seed-0 key, is already in Git under `sd21_stable/data/carrier/`. If no `stable_carrier` runtime exists yet, the script creates it, downloads the pinned SD2.1 snapshot, generates the 5,000 clean train and 5,000 verifier calibration images, and installs that exact tracked carrier without refitting PCA or changing the key. It computes new per-bit calibration from the verified scores of those 5,000 verifier images and 5,000 clean SD2.1 teacher images.
 
 Phase 1 saves a resumable checkpoint every 250 steps, including step 1,000. To generate an eight-image preview from that checkpoint while Phase 1 is running, wait until step 1,000 is saved, then run `bash run_sd21_perbit_preview_k1_1000.sh`. This uses the checkpoint without advancing or changing teacher training. It writes the images and paired LPIPS/PSNR report under `previews/k1_step_1000/`.
 
@@ -16,4 +16,4 @@ Phase 1 initializes from clean SD2.1 and trains for 3,000 steps. Phase 2 initial
 
 The script then distills SANA rank 4 and evaluates 12,500 and 20,000 step checkpoints. Sana TPR evaluation uses the existing SD2.1 verifier and sizes 1, 32, 64, 128, 256, and 512. Each stage logs and resumes from its own saved artifacts. Calibration vectors are recorded at `teacher_run/teacher_fp/per_bit_calibration.json`.
 
-The script reuses the existing stable SD2.1 reader snapshot when it matches the pinned file hashes. If it is missing, the pinned reader snapshot is downloaded into this experiment's own model directory.
+The script downloads the pinned SD2.1 reader and SANA snapshots if needed. No results folder from the old server is required.
