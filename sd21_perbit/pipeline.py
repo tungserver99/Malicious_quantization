@@ -43,11 +43,22 @@ def check_root():
     if ROOT.exists():
         manifest = ROOT / 'experiment.json'
         if manifest.exists():
-            require(read_json(manifest).get('method') == 'per_bit_distribution_translation_v1',
-                    'Output belongs to another experiment')
-        else:
-            allowed = {'logs', '.perbit.lock'}
-            require(all(p.name in allowed for p in ROOT.iterdir()), 'Per-bit output directory is not empty')
+            value = read_json(manifest)
+            if value.get('method') == 'sd21_rgb_stable_pca_8_64':
+                # Older bootstrap code used the experiment manifest name for its input record.
+                stable_inputs = ROOT / 'stable_inputs.json'
+                if stable_inputs.exists():
+                    require(read_json(stable_inputs) == value, 'Stable input provenance changed')
+                else:
+                    write_json(stable_inputs, value)
+                manifest.unlink()
+            else:
+                require(value.get('method') == 'per_bit_distribution_translation_v1',
+                        'Output belongs to another experiment')
+        allowed = {'logs', '.perbit.lock', 'teacher_run', 'coco_run', 'models', 'scores',
+                   'carrier_audit.json', 'stable_inputs.json'}
+        require(all(p.name in allowed for p in ROOT.iterdir()),
+                'Per-bit output contains unexpected files; refusing to overwrite it')
 
 
 def verify_source():
@@ -206,10 +217,10 @@ def bootstrap_stable_inputs():
            clean_manifest_sha256=train_manifest, carrier_sha256=carrier_hash,
            original_sha256=stable.ORIGINAL_COMPLETE_SHA))
 
-    if not (ROOT / 'experiment.json').exists():
+    if not (ROOT / 'stable_inputs.json').exists():
         stable_code = {str(path.relative_to(stable.HERE)): sha256(path)
                        for path in sorted(stable.HERE.rglob('*.py')) if '__pycache__' not in path.parts}
-        freeze(ROOT / 'experiment.json', dict(method='sd21_rgb_stable_pca_8_64', code=stable_code,
+        freeze(ROOT / 'stable_inputs.json', dict(method='sd21_rgb_stable_pca_8_64', code=stable_code,
                base_code=base.identity(),
                bundled_data={p.name: sha256(p) for p in sorted(base.DATA.glob('*.json'))},
                original_carrier=stable.ORIGINAL_COMPLETE_SHA, sd21_model=str(base.SD21.resolve())))
