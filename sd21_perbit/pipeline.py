@@ -109,6 +109,46 @@ def copy_json(source, destination):
     tmp.replace(destination)
 
 
+def configure_generation_batch(config):
+    """Set clean-image generation batch and safely reset only incomplete splits."""
+    raw = os.environ.get('SD21_PERBIT_GENERATION_BATCH', str(config.get('generation_batch', 16)))
+    try:
+        batch = int(raw)
+    except ValueError as exc:
+        raise RuntimeError('SD21_PERBIT_GENERATION_BATCH must be a positive integer') from exc
+    require(batch > 0, 'SD21_PERBIT_GENERATION_BATCH must be a positive integer')
+    config['generation_batch'] = batch
+
+    config_path = RUN / 'config.json'
+    if not config_path.exists():
+        return config
+    previous = read_json(config_path)
+    if previous == config:
+        return config
+    old_without_batch = dict(previous)
+    new_without_batch = dict(config)
+    old_without_batch.pop('generation_batch', None)
+    new_without_batch.pop('generation_batch', None)
+    require(old_without_batch == new_without_batch,
+            'Existing clean generation config differs beyond generation batch; refusing to rewrite it')
+    if previous.get('generation_batch') != batch:
+        for split in ('train', 'calibration'):
+            folder = RUN / 'images' / f'teacher_clean_{split}'
+            if (folder / 'image_hashes.json').exists():
+                continue
+            if folder.exists():
+                for image in folder.glob('sample_*.png'):
+                    image.unlink()
+                for partial in folder.glob('*.partial.png'):
+                    partial.unlink()
+                for metadata in ('generation.json', 'metadata.jsonl'):
+                    path = folder / metadata
+                    if path.exists():
+                        path.unlink()
+        write_json(config_path, config)
+    return config
+
+
 def bootstrap_stable_inputs():
     """Create the stable input run from the tracked carrier and pinned prompts."""
     from semantic_assets import snapshot_identity
@@ -132,6 +172,7 @@ def bootstrap_stable_inputs():
     config.update(teacher_rank=32, semantic_t_max=500, inference_steps=50, teacher_batch=4,
                   score_batch=config.get('score_batch', 8), carrier_pc_min=8,
                   carrier_pc_max=64, stable_candidate_count=32)
+    config = configure_generation_batch(config)
     config.pop('cache', None)
     config.pop('student_snapshot', None)
     config['teacher_snapshot'] = str(base.SD21)
