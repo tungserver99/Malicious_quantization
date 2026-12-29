@@ -12,7 +12,7 @@ Phase 1 saves a resumable checkpoint every 250 steps, including step 1,000. To g
 
 For each bit, it reuses the verified 5,000-image verifier score matrix and computes `tau_j = -Q_0.01(r_V,j)`, `sigma_V,j`, `T_j = max(0, tau_j) + sigma_V,j`. It scores the 5,000 existing clean SD2.1 teacher training images to compute `m_0,j` and `a_j = max(0, T_j - m_0,j)`. Quantiles use NumPy's linear interpolation and standard deviations use ddof 0. The vector is frozen before teacher training.
 
-The new teacher trains both phases from clean SD2.1 with the original step counts and optimizer settings. Both phases use the two original carrier paths, targeting `q_0 + a * sign`. Phase 2 also retains LPIPS and gradient balancing. Its watermark maintenance loss is the per-bit one-sided decrease from the frozen Phase 1 generated images.
+Phase 1 initializes from clean SD2.1 and trains for 3,000 steps. Phase 2 initializes from the completed Phase 1 adapter and trains for 600 steps, using the original optimizer settings and cadence. Both phases use the two original carrier paths, targeting `q_0 + a * sign`. Phase 2 also retains LPIPS and gradient balancing. Its watermark maintenance loss is the per-bit one-sided decrease from the frozen Phase 1 generated images.
 
 The script then distills SANA rank 4 and evaluates 12,500 and 20,000 step checkpoints. Sana TPR evaluation uses the existing SD2.1 verifier and sizes 1, 32, 64, 128, 256, and 512. Each stage logs and resumes from its own saved artifacts. Calibration vectors are recorded at `teacher_run/teacher_fp/per_bit_calibration.json`.
 
