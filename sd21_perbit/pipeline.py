@@ -1,0 +1,311 @@
+"""Isolated experiment for calibrated per-bit distribution translation."""
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import numpy as np
+from sd21_janus import pipeline as base
+from sd21_stable import pipeline as stable
+from common import freeze, read_json, sha256, write_json
+
+BASE_ROOT = base.ROOT.resolve()
+SOURCE = stable.ROOT
+SOURCE_RUN = SOURCE / 'teacher_run'
+ROOT = Path(os.environ.get('SD21_PERBIT_ROOT', str(BASE_ROOT / 'per_bit_translation'))).resolve()
+RUN = ROOT / 'teacher_run'
+COCO_RUN = ROOT / 'coco_run'
+STAGES = ('prepare', 'calibrate', 'k1', 'reference', 'refine', 'generate',
+          'sana_prepare', 'sana_cache', 'sana_train', 'sana_generate', 'sana_evaluate')
+HERE = Path(__file__).resolve().parent
+KAPPA = 1.0
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def configure():
+    protected = [SOURCE, BASE_ROOT / 'stable_carrier', BASE_ROOT / 'stable_sana_r4',
+                 base.SD21.resolve(), base.JANUS.resolve(), *(BASE_ROOT / n for n in ('k1', 'refine', 'janus'))]
+    require(ROOT != BASE_ROOT and ROOT not in BASE_ROOT.parents and
+            all(ROOT != p and ROOT not in p.parents and p not in ROOT.parents for p in protected),
+            'Per-bit output must have its own experiment directory')
+    base.ROOT, base.RUN, base.COCO_RUN = ROOT, RUN, COCO_RUN
+
+
+def check_root():
+    if ROOT.exists():
+        manifest = ROOT / 'experiment.json'
+        if manifest.exists():
+            require(read_json(manifest).get('method') == 'per_bit_distribution_translation_v1',
+                    'Output belongs to another experiment')
+        else:
+            allowed = {'logs', '.perbit.lock'}
+            require(all(p.name in allowed for p in ROOT.iterdir()), 'Per-bit output directory is not empty')
+
+
+def verify_source():
+    from semantic_carrier import SemanticCarrier
+    experiment = read_json(SOURCE / 'experiment.json')
+    require(experiment['method'] == 'sd21_rgb_stable_pca_8_64' and
+            experiment['base_code'] == base.identity(), 'Stable source or base code changed')
+    require(all(sha256(stable.HERE / name) == digest for name, digest in experiment['code'].items()),
+            'Historical stable source changed')
+    carrier_file = SOURCE_RUN / 'carrier/complete.json'
+    carrier_hash = sha256(carrier_file)
+    SemanticCarrier.load(carrier_file.parent)
+    audit = read_json(SOURCE / 'carrier_audit.json')
+    require(audit['carrier_sha256'] == carrier_hash, 'Carrier audit mismatch')
+    key = read_json(SOURCE_RUN / 'carrier/key.json')
+    require(key['key_seed'] == 0 and key['num_bits'] == 32, 'Unexpected carrier key')
+    prompts = read_json(SOURCE_RUN / 'prompts.json')
+    clean = {}
+    for split in ('train', 'calibration'):
+        folder = SOURCE_RUN / 'images' / f'teacher_clean_{split}'
+        clean[split] = base.verify_clean(folder, prompts[split])
+        generation = read_json(folder / 'generation.json')
+        require(generation['model_hashes'] == read_json(SOURCE_RUN / 'assets.json')['teacher_clean_hashes'] and
+                generation['prompts_sha256'] == sha256(SOURCE_RUN / 'prompts.json') and
+                generation['steps'] == 50 and generation['cfg'] == 7.5,
+                f'Clean source provenance changed: {split}')
+    require(len(prompts['train']) == len(prompts['calibration']) == 5000, 'Expected 5,000 clean images per split')
+    return dict(source=str(SOURCE), experiment=sha256(SOURCE / 'experiment.json'),
+                base_code=base.identity(), carrier=carrier_hash, key=sha256(SOURCE_RUN / 'carrier/key.json'),
+                clean=clean)
+
+
+def reader_path():
+    from semantic_assets import snapshot_identity
+    assets = read_json(SOURCE_RUN / 'assets.json')
+    manifest = read_json(base.DATA / 'sd21_manifest.json')
+    require(assets['teacher_clean_hashes'] == manifest['files'], 'Stable teacher SD2.1 snapshot changed')
+    for candidate in (base.SD21, Path(assets['teacher_clean'])):
+        candidate = Path(candidate).expanduser().resolve()
+        if candidate.is_dir():
+            try:
+                if snapshot_identity(candidate) == manifest['files']:
+                    return candidate
+            except ValueError:
+                pass
+    target = ROOT / 'models/sd21'
+    base.ensure_sd21_model(target, manifest)
+    require(snapshot_identity(target) == manifest['files'], 'SD2.1 reader snapshot hash mismatch')
+    return target.resolve()
+
+
+def copy_json(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        require(sha256(source) == sha256(destination), f'Frozen metadata changed: {destination}')
+        return
+    tmp = destination.with_suffix(destination.suffix + '.partial')
+    shutil.copyfile(source, tmp)
+    tmp.replace(destination)
+
+
+def prepare():
+    check_root()
+    provenance = verify_source()
+    model = reader_path()
+    assets = read_json(SOURCE_RUN / 'assets.json')
+    assets['teacher_clean'] = str(model)
+    assets['teacher'] = str(model)
+    config = read_json(SOURCE_RUN / 'config.json')
+    config['teacher_snapshot'] = str(model)
+    for name in ('config.json', 'prompts.json'):
+        copy_json(SOURCE_RUN / name, RUN / name)
+    freeze(RUN / 'assets.json', assets)
+    write_json(RUN / 'config.json', config)
+    for item in ('carrier', 'images/teacher_clean_train', 'images/teacher_clean_calibration'):
+        base.link(SOURCE_RUN / item, RUN / item)
+    copy_json(SOURCE_RUN / 'teacher_fp/calibration_target.json', RUN / 'teacher_fp/calibration_target.json')
+    coco = read_json(base.COCO)
+    coco['validation'] = coco['validation'][:128]
+    for name in ('config.json', 'assets.json'):
+        copy_json(RUN / name, COCO_RUN / name)
+    freeze(COCO_RUN / 'prompts.json', coco)
+    clean_test = SOURCE / 'coco_run/images/teacher_clean_test'
+    base.verify_clean(clean_test, coco['test'])
+    clean_generation = read_json(clean_test / 'generation.json')
+    require(clean_generation['model_hashes'] == assets['teacher_clean_hashes'] and
+            clean_generation['prompts_sha256'] == sha256(SOURCE / 'coco_run/prompts.json'),
+            'Existing clean teacher test generation changed')
+    base.link(clean_test, COCO_RUN / 'images/teacher_clean_test')
+    manifest = dict(method='per_bit_distribution_translation_v1', source=provenance,
+                    reader=str(model), reader_files=read_json(base.DATA / 'sd21_manifest.json')['files'],
+                    code={name: sha256(HERE / name) for name in ('pipeline.py', 'teacher.py', 'trainer.py')},
+                    original_method=sha256(__import__('sd21_original.method', fromlist=['__file__']).__file__),
+                    base_code=base.identity(), kappa=KAPPA, quantile=.01, quantile_method='linear',
+                    key_seed=0, num_bits=32)
+    freeze(ROOT / 'experiment.json', manifest)
+    print('Verified and linked stable carrier/key and clean data', flush=True)
+
+
+def require_experiment():
+    manifest = read_json(ROOT / 'experiment.json')
+    expected = {name: sha256(HERE / name) for name in ('pipeline.py', 'teacher.py', 'trainer.py')}
+    require(manifest['method'] == 'per_bit_distribution_translation_v1' and
+            manifest['code'] == expected and manifest['base_code'] == base.identity(),
+            'Per-bit experiment identity changed')
+    return sha256(ROOT / 'experiment.json')
+
+
+def calibrate():
+    identity = require_experiment()
+    cache = ROOT / 'scores'
+    cache.mkdir(parents=True, exist_ok=True)
+    verifier_scores = SOURCE / 'scores/clean_calibration.npz'
+    verifier_rows = read_json(SOURCE_RUN / 'prompts.json')['calibration']
+    verifier_images = read_json(SOURCE_RUN / 'images/teacher_clean_calibration/image_hashes.json')
+    verifier_inputs = dict(carrier=sha256(SOURCE_RUN / 'carrier/complete.json'),
+                           prompts=[row['text'] for row in verifier_rows],
+                           images=[row['sha256'] for row in verifier_images],
+                           assets=sha256(SOURCE_RUN / 'assets.json'))
+    require(read_json(verifier_scores.with_suffix('.json')) ==
+            dict(inputs=verifier_inputs, scores_sha256=sha256(verifier_scores)),
+            'Existing verifier calibration scores have invalid provenance')
+    with np.load(verifier_scores, allow_pickle=False) as data:
+        rv = data['coordinates'].copy()
+    r0q = base.score_images(RUN, RUN / 'images/teacher_clean_train',
+                            read_json(RUN / 'prompts.json')['train'],
+                            [base.image_name(i) for i in range(5000)], 'perbit_clean_teacher_train')
+    from semantic_carrier import SemanticCarrier
+    signs = SemanticCarrier.load(RUN / 'carrier').signs.numpy()
+    rv = np.asarray(rv, dtype=np.float64) * signs[None, :]
+    r0 = np.asarray(r0q, dtype=np.float64) * signs[None, :]
+    require(rv.shape == r0.shape == (5000, 32) and np.isfinite(rv).all() and np.isfinite(r0).all(),
+            'Invalid per-bit calibration matrices')
+    tau = -np.quantile(rv, .01, axis=0, method='linear')
+    sigma = rv.std(axis=0, ddof=0)
+    target = np.maximum(0., tau) + KAPPA * sigma
+    m0 = r0.mean(axis=0)
+    a = np.maximum(0., target - m0)
+    require(np.isfinite(a).all() and (sigma > 0).all(), 'Degenerate per-bit calibration')
+    result = dict(method='per_bit_distribution_translation_v1', carrier_sha256=sha256(RUN / 'carrier/complete.json'),
+                  key_sha256=sha256(RUN / 'carrier/key.json'), verifier_score_sha256=sha256(verifier_scores),
+                  clean_teacher_score_sha256=sha256(cache / 'perbit_clean_teacher_train.npz'),
+                  verifier_images_sha256=sha256(RUN / 'images/teacher_clean_calibration/image_hashes.json'),
+                  clean_teacher_images_sha256=sha256(RUN / 'images/teacher_clean_train/image_hashes.json'),
+                  n_verifier=5000, n_clean_teacher=5000, kappa=KAPPA, quantile=.01,
+                  quantile_method='numpy linear', std_ddof=0,
+                  tau=tau.tolist(), sigma_verifier=sigma.tolist(), T=target.tolist(),
+                  m0=m0.tolist(), a=a.tolist())
+    freeze(RUN / 'teacher_fp/per_bit_calibration.json', result)
+    freeze(ROOT / 'calibration_manifest.json', dict(experiment=identity,
+           calibration=sha256(RUN / 'teacher_fp/per_bit_calibration.json')))
+    print('Calibrated all 32 bit targets and fixed displacements', flush=True)
+
+
+def train(stage):
+    from sd21_perbit.trainer import train as train_teacher
+    require_experiment()
+    calibration = RUN / 'teacher_fp/per_bit_calibration.json'
+    require(calibration.is_file(), 'Run calibration before teacher training')
+    init = ROOT / 'k1' if stage == 'refine' else None
+    reference = ROOT / 'reference/images/k1_train' if stage == 'refine' else None
+    if stage == 'refine':
+        base.verify_clean(reference, read_json(RUN / 'prompts.json')['train'])
+    train_teacher(stage, RUN, ROOT / stage, init=init, reference=reference)
+
+
+def prepare_sana_context():
+    from sd21_sana import pipeline as sana
+    sana.SOURCE = ROOT
+    sana.SOURCE_RUN = RUN
+    sana.SOURCE_COCO = COCO_RUN
+    sana.ROOT = ROOT / 'sana_r4'
+    sana.MODEL = sana.ROOT / 'models/sana600m'
+    sana.BASE_ROOT = BASE_ROOT
+    base.ROOT, base.RUN, base.COCO_RUN = sana.ROOT, RUN, COCO_RUN
+
+    def verify_teacher():
+        teacher = ROOT / 'refine'
+        trained = read_json(teacher / 'trained.json')
+        protocol = read_json(teacher / 'protocol.json')
+        adapter = sha256(teacher / 'adapter_model.safetensors')
+        require(trained['adapter_sha256'] == adapter and trained['steps'] == 600 and
+                protocol['method'] == 'per_bit_distribution_translation_v1',
+                'Per-bit teacher is not complete')
+        merge = read_json(teacher / 'merge_test.json')
+        require(merge['adapter_sha256'] == adapter, 'Merged teacher differs from per-bit adapter')
+        prompts = read_json(COCO_RUN / 'prompts.json')
+        image_hashes = {}
+        for label, split, model_hashes in (
+            ('teacher_wm_train', 'train', merge['model_hashes']),
+            ('teacher_wm_test', 'test', merge['model_hashes']),
+            ('teacher_clean_test', 'test', read_json(RUN / 'assets.json')['teacher_clean_hashes']),
+        ):
+            folder = COCO_RUN / 'images' / label
+            image_hashes[label] = base.verify_clean(folder, prompts[split])
+            gen = read_json(folder / 'generation.json')
+            require(gen['model_hashes'] == model_hashes and
+                    gen['prompts_sha256'] == sha256(COCO_RUN / 'prompts.json') and
+                    gen['steps'] == 50 and gen['cfg'] == 7.5, f'Image provenance mismatch: {label}')
+        return dict(teacher_adapter=adapter, teacher_protocol=sha256(teacher / 'protocol.json'),
+                    per_bit_calibration=sha256(RUN / 'teacher_fp/per_bit_calibration.json'),
+                    carrier=sha256(RUN / 'carrier/complete.json'), images=image_hashes)
+
+    sana.verify_teacher = verify_teacher
+    return sana
+
+
+def run_stage(stage):
+    if stage == 'prepare':
+        prepare()
+    elif stage == 'calibrate':
+        calibrate()
+    elif stage in ('k1', 'refine'):
+        train(stage)
+    elif stage == 'reference':
+        require_experiment()
+        base.reference()
+    elif stage == 'generate':
+        require_experiment()
+        base.generate()
+    else:
+        sana = prepare_sana_context()
+        require_experiment()
+        {'sana_prepare': sana.prepare, 'sana_cache': sana.cache, 'sana_train': sana.train,
+         'sana_generate': sana.generate, 'sana_evaluate': sana.evaluate}[stage]()
+
+
+def run_all():
+    import fcntl
+    check_root()
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with (ROOT / '.perbit.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError('Another per-bit experiment is running') from exc
+        logs = ROOT / 'logs'
+        logs.mkdir(exist_ok=True)
+        for stage in STAGES:
+            print(f'[{datetime.now(timezone.utc).isoformat()}] {stage}', flush=True)
+            with (logs / f'{stage}.log').open('a', encoding='utf8') as log:
+                proc = subprocess.Popen([sys.executable, '-m', 'sd21_perbit.pipeline', stage],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                    pass_fds=(lock.fileno(),))
+                for line in proc.stdout:
+                    print(line, end='', flush=True)
+                    log.write(line)
+                    log.flush()
+                if proc.wait():
+                    raise SystemExit(f'{stage} failed, see {logs / (stage + ".log")}')
+
+
+if __name__ == '__main__':
+    configure()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('stage', nargs='?', default='all', choices=('all', *STAGES))
+    stage = parser.parse_args().stage
+    if stage == 'all':
+        run_all()
+    else:
+        run_stage(stage)
