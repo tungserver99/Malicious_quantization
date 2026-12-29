@@ -1,2 +1,10 @@
-# Adjust this value to change the image-generation batch size (for example, 32).
-SD21_PERBIT_GENERATION_BATCH=16 python -m sd21_perbit.pipeline all
+#!/usr/bin/env bash
+set -euo pipefail
+
+GENERATION_BATCH="${1:-16}"
+if [[ ! "$GENERATION_BATCH" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Usage: bash run_sd21_perbit_sana.sh [generation_batch]" >&2
+  exit 2
+fi
+
+SD21_PERBIT_GENERATION_BATCH="$GENERATION_BATCH" python -m sd21_perbit.pipeline all
