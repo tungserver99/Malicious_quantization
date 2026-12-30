@@ -40,3 +40,14 @@ python -m unittest discover -s tests -v
 ```
 
 Model được ghim trong `sd21_janus/data/sd21_manifest.json` và `pipeline.py`. Mã Janus lấy từ [DeepSeek Janus](https://github.com/deepseek-ai/Janus/tree/1daa72fa409002d40931bd7b36a9280362469ead), kèm giấy phép MIT trong `sd21_janus/vendor/JANUS_LICENSE`.
+
+## SANA Per-bit k1/K
+
+Experiment mới dùng carrier và ảnh sạch đã có từ nhánh Per-bit. Chuyển inputs rồi chạy toàn pipeline:
+
+```bash
+bash move_sd21_perbit_inputs_to_sana.sh
+bash run_sd21_sana_perbit_k1k.sh
+```
+
+Kết quả nằm dưới `runs/sd21_sana/per_bit_k1k/`.
