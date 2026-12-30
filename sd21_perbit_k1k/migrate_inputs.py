@@ -71,34 +71,87 @@ def verify_source():
             'Verifier calibration score matrix hash mismatch')
 
 
-def copy_inputs(files):
+def finish_move(files):
     TARGET.mkdir(parents=True, exist_ok=True)
     for name, digest in files.items():
         source, destination = SOURCE / name, TARGET / name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
+        source_exists, destination_exists = source.is_file(), destination.is_file()
+        if source_exists:
+            require(sha256(source) == digest, f'Source input changed during migration: {source}')
+        if destination_exists:
             require(sha256(destination) == digest, f'Conflicting existing input: {destination}')
+        if source_exists and destination_exists:
+            source.unlink()
+        elif source_exists:
+            try:
+                os.replace(source, destination)
+            except OSError:
+                partial = destination.with_name(destination.name + '.move-partial')
+                if partial.exists():
+                    partial.unlink()
+                shutil.copy2(source, partial)
+                require(sha256(partial) == digest, f'Input copy failed integrity check: {source}')
+                os.replace(partial, destination)
+                source.unlink()
         else:
-            shutil.copy2(source, destination)
-    write_json(TARGET / 'inputs_migrated.json', dict(
-        method=pipeline.METHOD, source=str(SOURCE), files=files))
+            require(destination_exists, f'Input disappeared during migration: {source}')
+
+    for name in DIRECTORIES:
+        folder = SOURCE / name
+        if folder.exists():
+            for path in sorted(folder.rglob('*'), reverse=True):
+                if path.is_dir():
+                    try:
+                        path.rmdir()
+                    except OSError:
+                        pass
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+    marker = dict(method=pipeline.METHOD, mode='move', source=str(SOURCE), files=files)
+    write_json(TARGET / 'inputs_migrated.json', marker)
+    write_json(SOURCE / 'inputs_moved_to_sana.json', dict(target=str(TARGET), files=files))
+    journal = TARGET / 'inputs_migration_in_progress.json'
+    if journal.exists():
+        journal.unlink()
 
 
 def migrate():
     require(SOURCE != TARGET and TARGET not in SOURCE.parents and SOURCE not in TARGET.parents,
             'Source and Sana target must be separate experiment roots')
+
+    journal = TARGET / 'inputs_migration_in_progress.json'
+    if journal.exists():
+        state = read_json(journal)
+        require(state.get('method') == pipeline.METHOD and state.get('source') == str(SOURCE),
+                'Interrupted migration journal belongs to another source or experiment')
+        finish_move(state['files'])
+        print(f'Moved verified inputs to {TARGET}', flush=True)
+        return
+
+    completed = TARGET / 'inputs_migrated.json'
+    if completed.exists() and read_json(completed).get('mode') == 'move':
+        state = read_json(completed)
+        require(state.get('method') == pipeline.METHOD and state.get('source') == str(SOURCE),
+                'Existing migration marker belongs to another source or experiment')
+        require(all((TARGET / name).is_file() and sha256(TARGET / name) == digest
+                    for name, digest in state['files'].items()),
+                'Moved input integrity check failed')
+        print(f'Inputs already moved to {TARGET}', flush=True)
+        return
+
     verify_source()
     files = manifest_files()
-    marker = TARGET / 'inputs_migrated.json'
-    if marker.exists():
-        previous = read_json(marker)
+    if completed.exists():
+        previous = read_json(completed)
         require(previous.get('method') == pipeline.METHOD and
                 previous.get('source') == str(SOURCE) and previous.get('files') == files,
                 'Existing migration marker does not match the verified source inputs')
-        print(f'Inputs already migrated to {TARGET}', flush=True)
-        return
-    copy_inputs(files)
-    print(f'Copied verified carrier, calibration and clean images to {TARGET}', flush=True)
+    write_json(journal, dict(method=pipeline.METHOD, source=str(SOURCE), files=files))
+    finish_move(files)
+    print(f'Moved verified carrier, calibration and clean images to {TARGET}', flush=True)
 
 
 if __name__ == '__main__':
