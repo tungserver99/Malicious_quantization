@@ -51,3 +51,13 @@ bash run_sd21_sana_perbit_k1k.sh
 ```
 
 Kết quả nằm dưới `runs/sd21_sana/per_bit_k1k/`.
+
+## SANA RSSF Adaptive Quantile Transport
+
+After moving the existing per-bit carrier and clean inputs into the Sana root, run the separate RSSF experiment:
+
+```bash
+bash run_sd21_sana_rssf.sh
+```
+
+It uses the existing carrier and clean teacher images, trains a fresh teacher with per-image/per-bit quantile transport, then distills and evaluates Sana. Outputs are under `runs/sd21_sana/rssf_adaptive_quantile_transport/`.
