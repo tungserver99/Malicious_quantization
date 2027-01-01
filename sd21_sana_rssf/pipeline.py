@@ -857,12 +857,13 @@ def target_evaluate():
     require(calibration['method'] == METHOD and calibration['k1'] == K1 and
             calibration['num_bits'] == K and calibration['tables_sha256'] == sha256(table_path),
             'Adaptive target calibration or table provenance is invalid')
-    clean_train_path = ROOT / 'scores/rssf_clean_teacher_train.npz'
+    train_rows = read_json(RUN / 'prompts.json')['train']
+    clean_train, clean_train_path = score_matrix(
+        RUN, RUN / 'images/teacher_clean_train', train_rows, 'rssf_clean_teacher_train',
+        INPUT_ROOT / 'scores/perbit_clean_teacher_train.npz')
     require(clean_train_path.is_file() and
             sha256(clean_train_path) == calibration['clean_teacher_score_sha256'],
             'Calibrated clean-teacher training score matrix is missing or changed')
-    with np.load(clean_train_path, allow_pickle=False) as data:
-        clean_train = data['coordinates'].copy()
 
     prompts = read_json(COCO_RUN / 'prompts.json')
     rows = prompts['test']
