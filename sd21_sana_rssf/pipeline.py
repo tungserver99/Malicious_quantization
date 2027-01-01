@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -18,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 METHOD = 'rssf_adaptive_quantile_transport_v1'
 K = 32
 K1 = 24
+PRE_TEACHER_EVAL_PIPELINE_SHA256 = '6898f5b0df5bc3c89568470b2cea77dcb99b09f674ab4a0913ec1fc4659a77d3'
 INPUT_ROOT = Path(os.environ.get('SD21_RSSF_INPUT_ROOT',
                                  str(HERE.parent / 'runs/sd21_sana/per_bit_k1k'))).resolve()
 INPUT_RUN = INPUT_ROOT / 'teacher_run'
@@ -30,7 +32,8 @@ SOURCE = INPUT_ROOT
 SOURCE_RUN = INPUT_RUN
 SOURCE_COCO = INPUT_COCO
 STAGES = ('prepare', 'calibrate', 'k1', 'reference', 'refine', 'generate',
-          'sana_prepare', 'sana_cache', 'sana_train', 'sana_generate', 'sana_evaluate')
+          'teacher_evaluate', 'sana_prepare', 'sana_cache', 'sana_train', 'sana_generate', 'sana_evaluate')
+AGGREGATE_SIZES = (1, 32, 64, 128, 256, 512)
 
 
 def require(value, message):
@@ -496,6 +499,7 @@ def prepare():
                     tie_policy='midrank; F(0)=1-p0; stable interpolation; no random smoothing',
                     key_seed=0, teacher_steps={'k1': 3000, 'refine': 600},
                     sana_rank=4, sana_steps=20000, sana_checkpoints=[12500, 20000])
+    migrate_teacher_eval_manifest(manifest)
     freeze(ROOT / 'experiment.json', manifest)
     print('Verified and linked existing carrier and clean teacher images; RSSF experiment is ready', flush=True)
 
@@ -542,6 +546,90 @@ def link_clean_dir(source, destination, rows):
                 f'Existing clean inputs differ: {destination}')
     else:
         destination.symlink_to(source, target_is_directory=True)
+
+
+def migrate_teacher_eval_manifest(expected):
+    """Record the one-time evaluation-stage source change without weakening integrity checks."""
+    path = ROOT / 'experiment.json'
+    if not path.exists():
+        return
+    old = read_json(path)
+    if old == expected:
+        calibration_path = ROOT / 'calibration_manifest.json'
+        if calibration_path.exists():
+            calibration = read_json(calibration_path)
+            current_hash = sha256(path)
+            if calibration.get('experiment') != current_hash:
+                backup = next((p for p in (ROOT / 'logs').glob(
+                    'experiment_before_teacher_evaluation_*.json')
+                    if sha256(p) == calibration.get('experiment')), None)
+                require(backup is not None,
+                        'Interrupted teacher-evaluation manifest migration has no verified backup')
+                suffix = backup.stem.removeprefix('experiment_before_teacher_evaluation_')
+                calibration_backup = ROOT / 'logs' / f'calibration_before_teacher_evaluation_{suffix}.json'
+                require(calibration_backup.exists() and read_json(calibration_backup) == calibration and
+                        calibration.get('calibration') == sha256(
+                            RUN / 'teacher_fp/adaptive_quantile_calibration.json') and
+                        calibration.get('tables') == sha256(
+                            RUN / 'teacher_fp/adaptive_quantile_tables.npz'),
+                        'Interrupted teacher-evaluation calibration backup does not match')
+                calibration['experiment'] = current_hash
+                write_json(calibration_path, calibration)
+                old_manifest = read_json(backup)
+                write_json(ROOT / 'logs/teacher_evaluation_manifest_migration.json', dict(
+                    reason='added teacher TPR and paired LPIPS/PSNR evaluation only',
+                    old_experiment_sha256=sha256(backup), new_experiment_sha256=current_hash,
+                    old_pipeline_sha256=old_manifest['code']['pipeline.py'],
+                    new_pipeline_sha256=expected['code']['pipeline.py'],
+                    calibration_sha256=calibration.get('calibration')))
+        return
+    old_body, new_body = dict(old), dict(expected)
+    old_code = old_body.pop('code', {})
+    new_code = new_body.pop('code', {})
+    require(old_body == new_body and old_code.keys() == new_code.keys() and
+            old_code.get('pipeline.py') == PRE_TEACHER_EVAL_PIPELINE_SHA256 and
+            all(old_code[name] == new_code[name] for name in new_code if name != 'pipeline.py'),
+            'Existing RSSF experiment differs beyond the added teacher evaluation stage')
+
+    calibration_path = ROOT / 'calibration_manifest.json'
+    calibration = None
+    if calibration_path.exists():
+        calibration = read_json(calibration_path)
+        require(calibration.get('experiment') == sha256(path) and
+                calibration.get('calibration') == sha256(RUN / 'teacher_fp/adaptive_quantile_calibration.json') and
+                calibration.get('tables') == sha256(RUN / 'teacher_fp/adaptive_quantile_tables.npz'),
+                'RSSF calibration manifest does not match the existing experiment')
+    else:
+        require(not (ROOT / 'k1/trained.json').exists() and not (ROOT / 'refine/trained.json').exists() and
+                not (RUN / 'teacher_fp/adaptive_quantile_calibration.json').exists(),
+                'Cannot update experiment identity after training without its calibration manifest')
+
+    logs = ROOT / 'logs'
+    logs.mkdir(parents=True, exist_ok=True)
+    old_hash = sha256(path)
+    suffix = old_hash[:12]
+    old_backup = logs / f'experiment_before_teacher_evaluation_{suffix}.json'
+    if old_backup.exists():
+        require(read_json(old_backup) == old, 'Existing experiment backup differs')
+    else:
+        write_json(old_backup, old)
+    if calibration is not None:
+        cal_backup = logs / f'calibration_before_teacher_evaluation_{suffix}.json'
+        if cal_backup.exists():
+            require(read_json(cal_backup) == calibration, 'Existing calibration backup differs')
+        else:
+            write_json(cal_backup, calibration)
+
+    write_json(path, expected)
+    new_hash = sha256(path)
+    if calibration is not None:
+        calibration['experiment'] = new_hash
+        write_json(calibration_path, calibration)
+    write_json(logs / 'teacher_evaluation_manifest_migration.json', dict(
+        reason='added teacher TPR and paired LPIPS/PSNR evaluation only',
+        old_experiment_sha256=old_hash, new_experiment_sha256=new_hash,
+        old_pipeline_sha256=old_code['pipeline.py'], new_pipeline_sha256=new_code['pipeline.py'],
+        calibration_sha256=calibration.get('calibration') if calibration else None))
 
 
 def require_experiment():
@@ -689,6 +777,74 @@ def prepare_sana_context():
     return sana
 
 
+def teacher_quality(rows):
+    import torch
+    import lpips
+    from PIL import Image
+
+    names = [image_name(i) for i in range(len(rows))]
+    watermarked = COCO_RUN / 'images/teacher_wm_test'
+    clean = COCO_RUN / 'images/teacher_clean_test'
+    net = lpips.LPIPS(net='alex', version='0.1').cuda().eval().requires_grad_(False)
+
+    def pixels(folder, start, stop):
+        values = []
+        for name in names[start:stop]:
+            with Image.open(folder / name) as image:
+                image = image.convert('RGB').resize((512, 512), Image.Resampling.LANCZOS)
+                values.append(torch.from_numpy(np.array(image, copy=True)).permute(2, 0, 1).float() / 127.5 - 1.)
+        return torch.stack(values).cuda()
+
+    lpips_values, psnr_values = [], []
+    for start in range(0, len(rows), 4):
+        stop = min(start + 4, len(rows))
+        marked, reference = pixels(watermarked, start, stop), pixels(clean, start, stop)
+        with torch.inference_mode():
+            lpips_values.extend(net(marked, reference).flatten().tolist())
+            mse = (marked - reference).square().mean((1, 2, 3))
+            psnr_values.extend((10 * torch.log10(4. / mse.clamp_min(1e-12))).tolist())
+    return dict(lpips=float(np.mean(lpips_values)), psnr_db=float(np.mean(psnr_values)),
+                paired_images=len(rows), reference='paired clean teacher test, same prompts and seeds')
+
+
+def teacher_evaluate():
+    prepare()
+    require_experiment()
+    sana = prepare_sana_context()
+    teacher_provenance = sana.verify_teacher()
+    base.ROOT, base.RUN, base.COCO_RUN = ROOT, RUN, COCO_RUN
+    from semantic_carrier import SemanticCarrier
+
+    prompts = read_json(COCO_RUN / 'prompts.json')
+    rows = prompts['test']
+    require(len(rows) == 1000, 'Expected 1,000 held-out teacher test images')
+    names = [image_name(i) for i in range(len(rows))]
+    marked = base.score_images(COCO_RUN, COCO_RUN / 'images/teacher_wm_test', rows,
+                               names, 'rssf_teacher_test')
+    clean = base.score_images(COCO_RUN, COCO_RUN / 'images/teacher_clean_test', rows,
+                              names, 'rssf_clean_teacher_test')
+    signs = SemanticCarrier.load(RUN / 'carrier').signs.numpy()
+    detection = base.aggregate_detection(marked, signs, sizes=AGGREGATE_SIZES, null=clean,
+                                         repeats=100, seed=20261029)
+    quality = teacher_quality(rows)
+    theoretical_fpr = sum(math.comb(K, bit) for bit in range(K1, K + 1)) / (2 ** K)
+    result = dict(method=METHOD, metric='TPR@1%FPR, accept at least 24/32 recovered bits',
+                  threshold_bits=K1, theoretical_null_fpr=theoretical_fpr,
+                  aggregate_sizes=list(AGGREGATE_SIZES), grouping_seed=20261029, partitions=100,
+                  teacher=teacher_provenance, paired_quality=quality, detection=detection)
+    output = ROOT / 'results'
+    output.mkdir(parents=True, exist_ok=True)
+    write_json(output / 'teacher_summary.json', result)
+    fields = ['model', 'size', 'tpr', 'fpr', 'groups_per_partition', 'partitions', 'lpips', 'psnr_db']
+    with (output / 'teacher_summary.csv').open('w', newline='', encoding='utf-8') as handle:
+        import csv
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(dict(model='teacher', **row, lpips=quality['lpips'], psnr_db=quality['psnr_db'])
+                         for row in detection)
+    print(f'DONE {output / "teacher_summary.csv"}', flush=True)
+
+
 def run_stage(stage):
     if stage == 'prepare':
         prepare()
@@ -702,6 +858,8 @@ def run_stage(stage):
     elif stage == 'generate':
         require_experiment()
         base.generate()
+    elif stage == 'teacher_evaluate':
+        teacher_evaluate()
     else:
         sana = prepare_sana_context()
         require_experiment()

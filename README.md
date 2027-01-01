@@ -61,3 +61,9 @@ bash run_sd21_sana_rssf.sh
 ```
 
 It uses the existing carrier and clean teacher images, trains a fresh teacher with per-image/per-bit quantile transport, then distills and evaluates Sana. Outputs are under `runs/sd21_sana/rssf_adaptive_quantile_transport/`.
+
+Teacher TPR and paired LPIPS/PSNR are written before Sana training to `results/teacher_summary.csv`. For a teacher whose test images are already generated, calculate the teacher metrics without restarting training:
+
+```bash
+bash run_sd21_sana_rssf.sh teacher_evaluate
+```
