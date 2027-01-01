@@ -20,6 +20,7 @@ METHOD = 'rssf_adaptive_quantile_transport_v1'
 K = 32
 K1 = 24
 PRE_TEACHER_EVAL_PIPELINE_SHA256 = '6898f5b0df5bc3c89568470b2cea77dcb99b09f674ab4a0913ec1fc4659a77d3'
+PRE_TARGET_EVAL_PIPELINE_SHA256 = '6368a436140b56872a1e678cc7a8c2ee818b975d0e4f71358eaaf3fc9dc86fe6'
 INPUT_ROOT = Path(os.environ.get('SD21_RSSF_INPUT_ROOT',
                                  str(HERE.parent / 'runs/sd21_sana/per_bit_k1k'))).resolve()
 INPUT_RUN = INPUT_ROOT / 'teacher_run'
@@ -587,7 +588,8 @@ def migrate_teacher_eval_manifest(expected):
     old_code = old_body.pop('code', {})
     new_code = new_body.pop('code', {})
     require(old_body == new_body and old_code.keys() == new_code.keys() and
-            old_code.get('pipeline.py') == PRE_TEACHER_EVAL_PIPELINE_SHA256 and
+            old_code.get('pipeline.py') in {PRE_TEACHER_EVAL_PIPELINE_SHA256,
+                                            PRE_TARGET_EVAL_PIPELINE_SHA256} and
             all(old_code[name] == new_code[name] for name in new_code if name != 'pipeline.py'),
             'Existing RSSF experiment differs beyond the added teacher evaluation stage')
 
