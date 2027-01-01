@@ -32,7 +32,7 @@ SOURCE = INPUT_ROOT
 SOURCE_RUN = INPUT_RUN
 SOURCE_COCO = INPUT_COCO
 STAGES = ('prepare', 'calibrate', 'k1', 'reference', 'refine', 'generate',
-          'teacher_evaluate', 'sana_prepare', 'sana_cache', 'sana_train', 'sana_generate', 'sana_evaluate')
+          'target_evaluate', 'teacher_evaluate', 'sana_prepare', 'sana_cache', 'sana_train', 'sana_generate', 'sana_evaluate')
 AGGREGATE_SIZES = (1, 32, 64, 128, 256, 512)
 
 
@@ -845,6 +845,69 @@ def teacher_evaluate():
     print(f'DONE {output / "teacher_summary.csv"}', flush=True)
 
 
+def target_evaluate():
+    """Measure single-image TPR of the adaptive targets before teacher training."""
+    prepare()
+    require_experiment()
+    calibration_path = RUN / 'teacher_fp/adaptive_quantile_calibration.json'
+    table_path = RUN / 'teacher_fp/adaptive_quantile_tables.npz'
+    calibration = read_json(calibration_path)
+    require(calibration['method'] == METHOD and calibration['k1'] == K1 and
+            calibration['num_bits'] == K and calibration['tables_sha256'] == sha256(table_path),
+            'Adaptive target calibration or table provenance is invalid')
+    clean_train_path = ROOT / 'scores/rssf_clean_teacher_train.npz'
+    require(clean_train_path.is_file() and
+            sha256(clean_train_path) == calibration['clean_teacher_score_sha256'],
+            'Calibrated clean-teacher training score matrix is missing or changed')
+    with np.load(clean_train_path, allow_pickle=False) as data:
+        clean_train = data['coordinates'].copy()
+
+    prompts = read_json(COCO_RUN / 'prompts.json')
+    rows = prompts['test']
+    names = [image_name(i) for i in range(len(rows))]
+    clean_test = base.score_images(COCO_RUN, COCO_RUN / 'images/teacher_clean_test', rows,
+                                   names, 'rssf_clean_teacher_test')
+    from semantic_carrier import SemanticCarrier
+    signs = SemanticCarrier.load(RUN / 'carrier').signs.numpy()
+    with np.load(table_path, allow_pickle=False) as data:
+        table = {name: data[name].copy() for name in data.files}
+    from sd21_sana_rssf.transport import AdaptiveQuantileTransport
+    transport = AdaptiveQuantileTransport(table, rho=calibration['rho'], device='cuda')
+
+    import torch
+    summaries = []
+    for split, coordinates in (('train_calibration', clean_train), ('test_heldout', clean_test)):
+        signed = np.asarray(coordinates, dtype=np.float32) * signs[None, :]
+        require(signed.ndim == 2 and signed.shape[1] == K and np.isfinite(signed).all(),
+                f'Invalid clean score matrix for {split}')
+        clean_tensor = torch.as_tensor(signed, device='cuda', dtype=torch.float32)
+        with torch.inference_mode():
+            shift, _ = transport(clean_tensor)
+            target = clean_tensor + shift
+            correct_bits = (target > 0).sum(dim=1).cpu().numpy()
+        summaries.append(dict(split=split, images=len(correct_bits), tpr=float(np.mean(correct_bits >= K1)),
+                              mean_correct_bits=float(np.mean(correct_bits)),
+                              median_correct_bits=float(np.median(correct_bits)),
+                              min_correct_bits=int(np.min(correct_bits)),
+                              max_correct_bits=int(np.max(correct_bits)), threshold_bits=K1))
+
+    result = dict(method=METHOD, definition='r_star = signed_clean_score + adaptive_transport_shift',
+                  rho=calibration['rho'], threshold_bits=K1, carrier_sha256=sha256(RUN / 'carrier/complete.json'),
+                  calibration_sha256=sha256(calibration_path), table_sha256=sha256(table_path),
+                  score_rule='count bits with r_star > 0; accept at least 24/32', summaries=summaries)
+    output = ROOT / 'results'
+    output.mkdir(parents=True, exist_ok=True)
+    write_json(output / 'target_summary.json', result)
+    fields = ['split', 'images', 'tpr', 'mean_correct_bits', 'median_correct_bits',
+              'min_correct_bits', 'max_correct_bits', 'threshold_bits']
+    with (output / 'target_summary.csv').open('w', newline='', encoding='utf-8') as handle:
+        import csv
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(summaries)
+    print(f'DONE {output / "target_summary.csv"}', flush=True)
+
+
 def run_stage(stage):
     if stage == 'prepare':
         prepare()
@@ -860,6 +923,8 @@ def run_stage(stage):
         base.generate()
     elif stage == 'teacher_evaluate':
         teacher_evaluate()
+    elif stage == 'target_evaluate':
+        target_evaluate()
     else:
         sana = prepare_sana_context()
         require_experiment()

@@ -67,3 +67,5 @@ Teacher TPR and paired LPIPS/PSNR are written before Sana training to `results/t
 ```bash
 bash run_sd21_sana_rssf.sh teacher_evaluate
 ```
+
+To measure single-image TPR of the adaptive target signal itself, without training the teacher, run `bash run_sd21_sana_rssf.sh target_evaluate`. It writes calibration-split and held-out target TPR to `results/target_summary.csv`.
