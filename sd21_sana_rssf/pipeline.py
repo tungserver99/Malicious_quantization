@@ -22,6 +22,7 @@ K1 = 24
 PRE_TEACHER_EVAL_PIPELINE_SHA256 = '6898f5b0df5bc3c89568470b2cea77dcb99b09f674ab4a0913ec1fc4659a77d3'
 PRE_TARGET_EVAL_PIPELINE_SHA256 = '6368a436140b56872a1e678cc7a8c2ee818b975d0e4f71358eaaf3fc9dc86fe6'
 PRE_TARGET_SCORE_PATH_PIPELINE_SHA256 = 'bc76992dbe861dd5a60fa652fb387f7ac01838faf5379d67583e87eab690acd1'
+PRE_SELF_CONTAINED_TEACHER_PIPELINE_SHA256 = 'e49fae4c39dae05df28e06b83c82a5c40a05e5ac0d7ed19b8b2e936d22dee7e7'
 INPUT_ROOT = Path(os.environ.get('SD21_RSSF_INPUT_ROOT',
                                  str(HERE.parent / 'runs/sd21_sana/per_bit_k1k'))).resolve()
 INPUT_RUN = INPUT_ROOT / 'teacher_run'
@@ -36,6 +37,8 @@ SOURCE_COCO = INPUT_COCO
 STAGES = ('prepare', 'calibrate', 'k1', 'reference', 'refine', 'generate',
           'target_evaluate', 'teacher_evaluate', 'sana_prepare', 'sana_cache', 'sana_train', 'sana_generate', 'sana_evaluate')
 AGGREGATE_SIZES = (1, 32, 64, 128, 256, 512)
+TEACHER_STAGES = ('prepare', 'calibrate', 'k1', 'reference', 'refine', 'generate',
+                  'target_evaluate', 'teacher_evaluate')
 
 
 def require(value, message):
@@ -287,9 +290,10 @@ def bootstrap_stable_inputs():
         else:
             freeze(COCO_RUN / name, value)
 
-    if not (RUN / 'images/teacher_clean_train/image_hashes.json').is_file() or not (
-            RUN / 'images/teacher_clean_calibration/image_hashes.json').is_file():
-        print('Generating the 5,000 clean teacher and 5,000 verifier calibration images', flush=True)
+    if any(not (RUN / f'images/teacher_clean_{split}/image_hashes.json').is_file()
+           for split in ('train', 'calibration')):
+        print('Generating 5,000 clean teacher training and 5,000 clean maintenance-calibration images',
+              flush=True)
         base.clean()
 
     carrier = RUN / 'carrier'
@@ -315,10 +319,26 @@ def bootstrap_stable_inputs():
                base_code=base.identity(),
                bundled_data={p.name: sha256(p) for p in sorted(base.DATA.glob('*.json'))},
                original_carrier=stable.ORIGINAL_COMPLETE_SHA, sd21_model=str(base.SD21.resolve())))
-    if not (RUN / 'teacher_fp/calibration_target.json').exists() or not (
-            ROOT / 'scores/clean_calibration.npz').exists():
-        print('Calibrating the fixed tracked carrier on the clean verifier images', flush=True)
+    if not (RUN / 'teacher_fp/calibration_target.json').is_file() or not (
+            ROOT / 'scores/clean_calibration.npz').is_file():
+        print('Calibrating the Phase 2 preservation floor on the clean verifier split', flush=True)
         base.calibration()
+
+
+def freeze_experiment(provenance):
+    target_carrier = RUN / 'carrier'
+    code_names = ('pipeline.py', 'teacher.py', 'trainer.py', 'transport.py')
+    manifest = dict(method=METHOD, source=provenance,
+                    code={name: sha256(HERE / name) for name in code_names},
+                    base_code=base.identity(), carrier=sha256(target_carrier / 'complete.json'),
+                    k1=K1, num_bits=K, rho=K1 / K,
+                    transport='empirical per-bit KL-optimal sign-mass quantile map',
+                    tie_policy='midrank; F(0)=1-p0; stable interpolation; no random smoothing',
+                    key_seed=0, teacher_steps={'k1': 3000, 'refine': 600},
+                    sana_rank=4, sana_steps=20000, sana_checkpoints=[12500, 20000])
+    migrate_teacher_eval_manifest(manifest)
+    freeze(ROOT / 'experiment.json', manifest)
+    print('Verified carrier and clean teacher images; RSSF experiment is ready', flush=True)
 
 
 def migrate_experiment_manifest(manifest):
@@ -448,6 +468,20 @@ def migrate_experiment_manifest(manifest):
 
 def prepare():
     check_root()
+    if not (INPUT_ROOT / 'inputs_migrated.json').is_file():
+        bootstrap_stable_inputs()
+        prompts = read_json(RUN / 'prompts.json')
+        provenance = dict(source='bundled carrier and fresh SD2.1 clean images',
+                          stable_inputs=sha256(ROOT / 'stable_inputs.json'),
+                          carrier=sha256(RUN / 'carrier/complete.json'),
+                          key=sha256(RUN / 'carrier/key.json'),
+                          clean_teacher_train=base.verify_clean(
+                              RUN / 'images/teacher_clean_train', prompts['train']),
+                          clean_generation=sha256(RUN / 'images/teacher_clean_train/generation.json'),
+                          prompts=sha256(RUN / 'prompts.json'), assets=sha256(RUN / 'assets.json'))
+        freeze_experiment(provenance)
+        return
+
     migration = read_json(INPUT_ROOT / 'inputs_migrated.json')
     require(migration.get('mode') == 'move' and migration.get('method') ==
             'per_bit_distribution_translation_k1_over_k_v1',
@@ -492,18 +526,7 @@ def prepare():
 
     provenance.update(input_root=str(INPUT_ROOT), input_migration=sha256(INPUT_ROOT / 'inputs_migrated.json'),
                       clean_teacher_test=clean_test)
-    code_names = ('pipeline.py', 'teacher.py', 'trainer.py', 'transport.py')
-    manifest = dict(method=METHOD, source=provenance,
-                    code={name: sha256(HERE / name) for name in code_names},
-                    base_code=base.identity(), carrier=sha256(target_carrier / 'complete.json'),
-                    k1=K1, num_bits=K, rho=K1 / K,
-                    transport='empirical per-bit KL-optimal sign-mass quantile map',
-                    tie_policy='midrank; F(0)=1-p0; stable interpolation; no random smoothing',
-                    key_seed=0, teacher_steps={'k1': 3000, 'refine': 600},
-                    sana_rank=4, sana_steps=20000, sana_checkpoints=[12500, 20000])
-    migrate_teacher_eval_manifest(manifest)
-    freeze(ROOT / 'experiment.json', manifest)
-    print('Verified and linked existing carrier and clean teacher images; RSSF experiment is ready', flush=True)
+    freeze_experiment(provenance)
 
 
 def verify_rssf_inputs(migration):
@@ -591,7 +614,8 @@ def migrate_teacher_eval_manifest(expected):
     require(old_body == new_body and old_code.keys() == new_code.keys() and
             old_code.get('pipeline.py') in {PRE_TEACHER_EVAL_PIPELINE_SHA256,
                                             PRE_TARGET_EVAL_PIPELINE_SHA256,
-                                            PRE_TARGET_SCORE_PATH_PIPELINE_SHA256} and
+                                            PRE_TARGET_SCORE_PATH_PIPELINE_SHA256,
+                                            PRE_SELF_CONTAINED_TEACHER_PIPELINE_SHA256} and
             all(old_code[name] == new_code[name] for name in new_code if name != 'pipeline.py'),
             'Existing RSSF experiment differs beyond the added teacher evaluation stage')
 
@@ -937,7 +961,7 @@ def run_stage(stage):
          'sana_generate': sana.generate, 'sana_evaluate': sana.evaluate}[stage]()
 
 
-def run_all():
+def run_stages(stages):
     import fcntl
     check_root()
     ROOT.mkdir(parents=True, exist_ok=True)
@@ -948,7 +972,7 @@ def run_all():
             raise RuntimeError('The Sana RSSF experiment is already running') from exc
         logs = ROOT / 'logs'
         logs.mkdir(exist_ok=True)
-        for stage in STAGES:
+        for stage in stages:
             print(f'[{datetime.now(timezone.utc).isoformat()}] {stage}', flush=True)
             with (logs / f'{stage}.log').open('a', encoding='utf8') as log:
                 proc = subprocess.Popen([sys.executable, '-m', 'sd21_sana_rssf.pipeline', stage],
@@ -962,12 +986,22 @@ def run_all():
                     raise SystemExit(f'{stage} failed, see {logs / (stage + ".log")}')
 
 
+def run_all():
+    run_stages(STAGES)
+
+
+def run_teacher_only():
+    run_stages(TEACHER_STAGES)
+
+
 if __name__ == '__main__':
     configure()
     parser = argparse.ArgumentParser()
-    parser.add_argument('stage', nargs='?', default='all', choices=('all', *STAGES))
+    parser.add_argument('stage', nargs='?', default='all', choices=('all', 'teacher', *STAGES))
     stage = parser.parse_args().stage
     if stage == 'all':
         run_all()
+    elif stage == 'teacher':
+        run_teacher_only()
     else:
         run_stage(stage)

@@ -1,6 +1,14 @@
 # RSSF Adaptive Quantile Transport with SANA
 
-Run from the repository root after the reusable carrier and clean-teacher inputs have been moved to `runs/sd21_sana/per_bit_k1k/`. If that migration has not run yet, do it once with `bash move_sd21_perbit_inputs_to_sana.sh`.
+For a fresh server with only a git clone, run the teacher-only flow from the repository root:
+
+```bash
+bash run_sd21_sana_rssf.sh teacher
+```
+
+It downloads the pinned SD2.1 model, reuses the committed carrier at `sd21_stable/data/carrier/`, generates clean images, calculates fresh preservation and adaptive 24/32 calibrations, trains both teacher phases, generates teacher images, and evaluates the target and teacher. It stops before any Sana/student stage. It does not require the old server's `runs/` directory or the input-move script. All stages resume from their existing artifacts/checkpoints.
+
+To run both teacher and Sana, use `bash run_sd21_sana_rssf.sh` as before. When verified per-bit inputs already exist under `runs/sd21_sana/per_bit_k1k/`, the pipeline can reuse them.
 
 ```bash
 bash run_sd21_sana_rssf.sh
